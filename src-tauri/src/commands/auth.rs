@@ -5,6 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, State};
 
 use crate::app_state::{AppState, NetworkConfig};
@@ -155,6 +156,11 @@ pub async fn sign_in_with_webview(
     let cookie_url = tauri::Url::parse(SIGNIN_COOKIE_URL)
         .map_err(|_| EhError::Cookie("invalid sign-in cookie URL".into()))?;
     let config = NetworkConfig::load(&state.db)?.to_client_config()?;
+    // Reading the native cookie store pumps GTK's main loop on Linux: wry
+    // iterates it until the cookie manager answers. Doing that while the window
+    // is still navigating makes WebKit cancel the page it is loading and render
+    // "Operation was cancelled", so reads wait for a finished https page.
+    let (loaded_tx, loaded_rx) = tokio::sync::watch::channel(false);
     let window = tauri::WebviewWindowBuilder::new(
         &app,
         SIGNIN_WINDOW_LABEL,
@@ -164,6 +170,13 @@ pub async fn sign_in_with_webview(
         ),
     )
     .title("Sign in — Yomira")
+    .on_page_load(move |_window, payload| {
+        // `Finished` for the blank document that precedes the navigation is
+        // not a usable page; only an https page carries the session.
+        let finished =
+            matches!(payload.event(), PageLoadEvent::Finished) && payload.url().scheme() == "https";
+        let _ = loaded_tx.send(finished);
+    })
     .inner_size(1000.0, 800.0)
     .resizable(true)
     .build()
@@ -182,7 +195,13 @@ pub async fn sign_in_with_webview(
         || {
             let window = window.clone();
             let url = cookie_url.clone();
+            let loaded = loaded_rx.clone();
             async move {
+                // Nothing has finished loading yet, so the page is either still
+                // arriving or mid-redirect; reading now would cancel it.
+                if !*loaded.borrow() {
+                    return Ok(None);
+                }
                 // Tauri dispatches this synchronous API to the native UI
                 // thread; keep its wait off the async executor and event handler.
                 let found =
