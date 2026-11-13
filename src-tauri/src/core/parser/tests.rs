@@ -305,6 +305,35 @@ fn preview_set_large_layout() {
     assert_eq!(set.rows[1].token, "0f0f6666aa");
 }
 
+#[test]
+fn preview_set_sprite_layout_keeps_declared_content_box() {
+    // The current site layout puts 20 pages in one image with a fixed 200px
+    // pitch. Each cell declares the content box inside its slot, and the y
+    // position is written as a bare `0`, not `0px`.
+    let set = parse_preview_set(&fixture("gallery_previews_gt200.html"), 0);
+    assert_eq!(set.rows.len(), 4);
+    let slot = |i: usize| {
+        (
+            set.rows[i].xres,
+            set.rows[i].yres,
+            set.rows[i].xoffset,
+            set.rows[i].yoffset,
+        )
+    };
+    assert_eq!(slot(0), (200, 292, 0, 0));
+    assert_eq!(slot(1), (200, 292, 200, 0));
+    // Narrower content: the declared width is the crop width, not the pitch.
+    assert_eq!(slot(2), (171, 300, 400, 0));
+    assert_eq!(slot(3), (200, 114, 600, 0));
+    // All four share the sprite image, so the offset must come from the CSS.
+    assert!(set
+        .rows
+        .iter()
+        .all(|row| row.url == "https://ehgt.org/t/aa/bb/4325759-0.webp"));
+    assert_eq!(set.rows[3].gid, 4325759);
+    assert_eq!(set.rows[3].token, "11aa22bb33");
+}
+
 // ---------------------------------------------------------------------
 // Gallery page (reader)
 // ---------------------------------------------------------------------

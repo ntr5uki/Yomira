@@ -35,6 +35,9 @@ export function PreviewPager({
 
   return (
     <div>
+      {/* A fixed 3:4 frame per column keeps every row the same height; a page
+          with another shape is centred inside it instead of stretching the
+          tile (or leaving the row ragged). */}
       <div className="grid grid-cols-4 gap-2 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10">
         {query.data?.previews.map((p) => (
           <Link
@@ -46,10 +49,18 @@ export function PreviewPager({
               url={p.thumb}
               alt={t("detail.pageAlt", { n: p.index + 1 })}
               crop={p.width > 0 && p.height > 0
-                ? { width: p.width, height: p.height, xOffset: p.xOffset, yOffset: p.yOffset }
+                ? {
+                    width: p.width,
+                    height: p.height,
+                    xOffset: p.xOffset,
+                    yOffset: p.yOffset,
+                    frame: { width: 3, height: 4 },
+                  }
                 : undefined}
               placeholderAspectRatio="3 / 4"
-              className="w-full"
+              // Large-preview layouts send a whole page image with no crop; keep
+              // it inside the same frame so the rows stay even.
+              className={p.width > 0 && p.height > 0 ? "w-full" : "aspect-[3/4] w-full object-contain"}
             />
           </Link>
         ))}

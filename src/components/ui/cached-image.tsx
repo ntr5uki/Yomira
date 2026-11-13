@@ -30,7 +30,16 @@ export function CachedImage({
   style?: React.CSSProperties;
   loading?: "lazy" | "eager";
   referrerPolicy?: React.ImgHTMLAttributes<HTMLImageElement>["referrerPolicy"];
-  crop?: { width: number; height: number; xOffset: number; yOffset: number };
+  /** Sprite geometry: the tile's pixel box inside the source image. `frame`
+   * makes the viewport that shape instead of the tile's own, with the tile
+   * centred inside it, so a grid of mixed page sizes still lines up. */
+  crop?: {
+    width: number;
+    height: number;
+    xOffset: number;
+    yOffset: number;
+    frame?: { width: number; height: number };
+  };
   placeholderAspectRatio?: string;
 }) {
   const t = useT();
@@ -59,11 +68,20 @@ export function CachedImage({
 
   const src = imageSrc(url);
   const key = `${src ?? ""}#${attempt}`;
+  // Viewport aspect: the frame when one is given, otherwise the tile itself.
+  const frameAspect = crop ? (crop.frame ? crop.frame.height / crop.frame.width : crop.height / crop.width) : 1;
   const placeholderStyle = {
     ...style,
-    aspectRatio: crop ? `${crop.width} / ${crop.height}` : style?.aspectRatio ?? placeholderAspectRatio,
+    aspectRatio: crop
+      ? crop.frame
+        ? `${crop.frame.width} / ${crop.frame.height}`
+        : `${crop.width} / ${crop.height}`
+      : style?.aspectRatio ?? placeholderAspectRatio,
   };
   const naturalWidth = crop && decoded?.key === key ? decoded.width : 0;
+  // Source pixels per viewport width. Fitting the tile into the frame takes the
+  // smaller of the two axes; without a frame the tile fills the width exactly.
+  const scale = crop ? Math.min(1 / crop.width, frameAspect / crop.height) : 0;
 
   if (src === null || failed === key) {
     return (
@@ -108,9 +126,11 @@ export function CachedImage({
             position: "absolute",
             // Keep an unresolved lazy image inside the viewport; WebKit may
             // never load a zero-width image positioned outside its crop.
-            left: naturalWidth ? `${(-100 * crop.xOffset) / crop.width}%` : "0%",
-            top: naturalWidth ? `${(-100 * crop.yOffset) / crop.height}%` : "0%",
-            width: naturalWidth ? `${(100 * naturalWidth) / crop.width}%` : "100%",
+            left: naturalWidth ? `${100 * ((1 - crop.width * scale) / 2 - crop.xOffset * scale)}%` : "0%",
+            top: naturalWidth
+              ? `${(100 * ((frameAspect - crop.height * scale) / 2 - crop.yOffset * scale)) / frameAspect}%`
+              : "0%",
+            width: naturalWidth ? `${100 * naturalWidth * scale}%` : "100%",
             height: "auto",
             maxWidth: "none",
             visibility: naturalWidth ? "visible" : "hidden",
