@@ -1,8 +1,8 @@
 # Local prebuilt package: source archive contains the already compiled fixes.
 # Keep the adjacent archive unchanged; its digest deliberately pins this build.
 pkgname=yomira-local-bin
-pkgver=1.0.0
-pkgrel=5
+pkgver=1.1.0
+pkgrel=1
 pkgdesc='Yomira gallery browser, locally built with uncommitted fixes'
 arch=('x86_64')
 url='https://github.com/Nya-Foundation/Yomira'
@@ -22,9 +22,9 @@ optdepends=('xdg-utils: open external links')
 provides=("yomira=${pkgver}" "yomira-bin=${pkgver}")
 conflicts=('yomira' 'yomira-bin')
 options=('!strip' '!debug')
-_source_dir='yomira-local-bin-1.0.0-local-fixes-20261112-toplist'
+_source_dir='yomira-local-bin-1.1.0-local-fixes-20261113-upstream-1.1.0'
 source=("${_source_dir}.tar.zst")
-sha256sums=('b1b00136ca5c27a1a4d353414cc0a66474f51db99eb9f5e11912577fb731b141')
+sha256sums=('276862d6805e3e2bceba66ff9107a25211bd519975a7a65166e0cd9c3af6007e')
 
 package() {
   local source_root="$srcdir/$_source_dir"
@@ -36,7 +36,7 @@ package() {
   install -Dm644 "$source_root/icons/128x128@2x.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/yomira.png"
   install -Dm644 "$source_root/icons/icon.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/yomira.png"
   local name
-  for name in LICENSE NOTICE Apache-2.0.txt Ehviewer_CN_SXJ-LICENSE.txt; do
+  for name in LICENSE NOTICE THIRD_PARTY_NOTICES.md Apache-2.0.txt Ehviewer_CN_SXJ-LICENSE.txt; do
     install -Dm644 "$source_root/licenses/$name" "$pkgdir/usr/lib/Yomira/licenses/$name"
     install -Dm644 "$source_root/licenses/$name" "$pkgdir/usr/share/licenses/$pkgname/$name"
   done
