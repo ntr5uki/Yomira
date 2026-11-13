@@ -2,8 +2,8 @@
 # Keep the adjacent archive unchanged; its digest deliberately pins this build.
 pkgname=yomira-local-bin
 pkgver=1.1.0
-pkgrel=4
-pkgdesc='Yomira gallery browser, locally built with uncommitted fixes'
+pkgrel=5
+pkgdesc='Yomira gallery browser, locally built with additional fixes'
 arch=('x86_64')
 url='https://github.com/Nya-Foundation/Yomira'
 license=('GPL-3.0-only')
@@ -22,9 +22,9 @@ optdepends=('xdg-utils: open external links')
 provides=("yomira=${pkgver}" "yomira-bin=${pkgver}")
 conflicts=('yomira' 'yomira-bin')
 options=('!strip' '!debug')
-_source_dir='yomira-local-bin-1.1.0-local-fixes-20261113-uniform-grid'
+_source_dir='yomira-local-bin-1.1.0-local-fixes-20261113-preview-return'
 source=("${_source_dir}.tar.zst")
-sha256sums=('65d57b3fee456df5abe9330d0a0bcdf9714ecb68c25b2b545b67acce908632b4')
+sha256sums=('5c8e10dfe9fd654870eba5bcca786c8b94ac33c1abc42d0d34668c32b32c8f60')
 
 package() {
   local source_root="$srcdir/$_source_dir"
