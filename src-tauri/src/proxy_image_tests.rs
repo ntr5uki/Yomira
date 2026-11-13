@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::app_state::NetworkConfig;
 use crate::core::{EhClient, InMemoryCookieStore};
-use crate::http_images::{self, LocalImages};
+use crate::http_images::{self, LocalImages, RemoteResolver};
 use crate::image_cache::{self, ImageCache};
 
 // A Pillow-generated, verified synthetic PNG shared with the renderer test.
@@ -88,7 +88,12 @@ async fn exercise_proxy(proxy_type: &str) {
         chrono::Utc::now().timestamp_nanos_opt().unwrap()
     ));
     let cache = ImageCache::open(dir.clone(), 1024 * 1024).unwrap();
-    let image_port = http_images::spawn_server(dir.clone(), LocalImages::default()).unwrap();
+    let image_port = http_images::spawn_server(
+        dir.clone(),
+        LocalImages::default(),
+        RemoteResolver::disconnected(),
+    )
+    .unwrap();
     let hosts = HashMap::from([(
         "proxy-image.invalid".to_owned(),
         vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 17))],

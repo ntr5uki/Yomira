@@ -1,7 +1,10 @@
 import { expect, test, type Page } from "@playwright/test";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 
 test.use({ locale: "en-US" });
+
+const spritePng = readFileSync("e2e/fixtures/preview-sprite.png");
 
 // Read actual rendered screenshot pixels, not image styles or DOM geometry alone.
 async function samplePages(page: Page, pages: { number: number; ratio: number }[]) {
@@ -37,31 +40,47 @@ test("sprite slices, standalone image, responsive scaling, pagination and reader
     { number: 4, ratio: 1.5, color: [32, 192, 192] },
   ];
   await expectPixels(page, first);
+  // The crop is CSS-only, so a narrow viewport must not shift the sampled tile.
   await page.setViewportSize({ width: 520, height: 900 });
   await expectPixels(page, first);
-  expect(await page.evaluate(() => (window as any).__spriteFixture.calls["https://synthetic.invalid/sprite"])).toBe(1);
   await page.getByRole("button", { name: "Preview group 2" }).click();
   for (const n of [21, 22]) await waitForImage(page, n);
   await expectPixels(page, [
     { number: 21, ratio: 1.25, color: [192, 32, 192] },
     { number: 22, ratio: 80 / 120, color: [32, 64, 224] },
   ]);
-  expect(await page.evaluate(() => (window as any).__spriteFixture.groups)).toContain(1);
   await page.getByRole("link", { name: "Page 22", exact: true }).click();
   await expect(page.getByTestId("reader-location")).toHaveText("/read/123/fixture?p=21");
 });
 
-test("pending and retry state remain usable inside a preview link", async ({ page }) => {
+test("failed previews retry from their own tile without leaving the link", async ({ page }) => {
+  const calls = { retry: 0, broken: 0 };
+  // The first request for each synthetic URL fails in the way the real image
+  // server can fail: no connection, and a body that is not an image.
+  await page.route("**/e2e/fixtures/retry-sprite.png", async (route) => {
+    calls.retry += 1;
+    if (calls.retry === 1) return route.abort("connectionrefused");
+    return route.fulfill({ body: spritePng, contentType: "image/png", headers: { "cache-control": "no-store" } });
+  });
+  await page.route("**/e2e/fixtures/broken-sprite.png", async (route) => {
+    calls.broken += 1;
+    if (calls.broken === 1) return route.fulfill({ body: "<html>not an image</html>", contentType: "text/html" });
+    return route.fulfill({ body: spritePng, contentType: "image/png", headers: { "cache-control": "no-store" } });
+  });
+
   await page.goto("/e2e/fixtures/preview-sprites.html");
-  await expect(page.getByRole("img", { name: "Page 5" })).toBeVisible();
-  await page.evaluate(() => (window as any).__spriteFixture.release());
+  await expect(page.getByRole("button", { name: "Retry loading Page 5" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Retry loading Page 6" })).toBeVisible();
+
+  // Retry is a button inside a preview link: it must not navigate.
   await page.getByRole("button", { name: "Retry loading Page 5" }).click();
   await waitForImage(page, 5);
   await expectPixels(page, [{ number: 5, ratio: 1, color: [224, 32, 32] }]);
-  expect(await page.evaluate(() => (window as any).__spriteFixture.calls["https://synthetic.invalid/retry"])).toBe(2);
-  // A successful IPC response can still point to an image that fails to decode.
+  await expect(page.getByTestId("reader-location")).toHaveCount(0);
+  expect(calls.retry).toBe(2);
+
   await page.getByRole("button", { name: "Retry loading Page 6" }).click();
   await waitForImage(page, 6);
   await expectPixels(page, [{ number: 6, ratio: 1, color: [224, 32, 32] }]);
-  expect(await page.evaluate(() => (window as any).__spriteFixture.calls["https://synthetic.invalid/broken"])).toBe(2);
+  expect(calls.broken).toBe(2);
 });

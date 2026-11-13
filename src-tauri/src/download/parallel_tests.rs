@@ -297,7 +297,8 @@ async fn real_http_image_bodies_transfer_concurrently() {
                 proxy: Some(format!("http://{address}")),
                 ..ClientConfig::default()
             })
-            .unwrap(),
+            .unwrap()
+            .into(),
         ),
     });
     let worker = tokio::spawn(async move {

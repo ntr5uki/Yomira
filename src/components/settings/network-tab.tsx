@@ -3,6 +3,7 @@ import { HostsEditor } from "./hosts-editor";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { getNetworkConfig, setNetworkConfig } from "../../lib/api";
+import { invalidateServedImages } from "../../lib/image-source";
 import { useT } from "../../lib/i18n";
 import type { NetworkConfig } from "../../lib/types";
 import { toast } from "../../stores/toast";
@@ -33,12 +34,10 @@ export function NetworkTab() {
       for (const key of ["page", "gallery-list", "gallery-detail"]) {
         void queryClient.invalidateQueries({ queryKey: [key] });
       }
-      // A previously failed image stays mounted in its error state until it
-      // is refetched. Retry only failures; successful cache mappings remain valid.
-      void queryClient.invalidateQueries({
-        queryKey: ["image-url"],
-        predicate: (query) => query.state.status === "error",
-      });
+      // An <img> keeps its own failure, and the served URL does not change
+      // when the network configuration does: remount them all once so the
+      // request repeats through the new proxy, DNS and hosts settings.
+      invalidateServedImages();
       if (applied) {
         toast.success(t("settings.network.applied"), t("settings.network.appliedDesc"));
       } else {
