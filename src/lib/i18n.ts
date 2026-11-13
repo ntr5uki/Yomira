@@ -58,6 +58,12 @@ const en = {
   "shortcuts.zoom": "Zoom interface / reader image",
   "shortcuts.zoomReset": "Reset zoom",
 
+  // toplist
+  "toplist.yesterday": "Yesterday",
+  "toplist.month": "Past month",
+  "toplist.year": "Past year",
+  "toplist.all": "All time",
+
   // common
   "common.retry": "Retry",
   "common.errorTitle": "Something went wrong",
@@ -410,7 +416,7 @@ const en = {
   "settings.reader.paged": "Paged",
   "settings.reader.continuous": "Continuous",
   "settings.reader.preload": "Preload pages",
-  "settings.reader.preloadHint": "Preload 0–10 pages ahead. Set 0 to turn preloading off.",
+  "settings.reader.preloadHint": "Preload 0–10 pages ahead. Also sets the total number of concurrent download images across galleries. At 0, preloading is off and downloads use one image at a time.",
 
   // settings: site
   "settings.site.tagDb": "Tag database",
@@ -430,6 +436,7 @@ const en = {
   "settings.network.ehentai": "E-Hentai",
   "settings.network.exhentai": "ExHentai",
   "settings.network.proxyType": "Proxy type",
+  "settings.network.socksDnsHint": "The SOCKS5 proxy resolves destination domains; destination hosts overrides and DoH are bypassed.",
   "settings.network.proxyNone": "None",
   "settings.network.proxyHost": "Proxy host",
   "settings.network.proxyPort": "Proxy port",
@@ -566,6 +573,11 @@ const zh: Record<TKey, string> = {
   "shortcuts.history": "后退 / 前进",
   "shortcuts.zoom": "缩放界面 / 阅读图片",
   "shortcuts.zoomReset": "重置缩放",
+
+  "toplist.yesterday": "昨日",
+  "toplist.month": "过去一个月",
+  "toplist.year": "过去一年",
+  "toplist.all": "全部时间",
 
   "common.retry": "重试",
   "common.errorTitle": "出了点问题",
@@ -895,7 +907,7 @@ const zh: Record<TKey, string> = {
   "settings.reader.paged": "翻页",
   "settings.reader.continuous": "连续滚动",
   "settings.reader.preload": "预加载页数",
-  "settings.reader.preloadHint": "提前加载 0–10 页，设为 0 可关闭预加载。",
+  "settings.reader.preloadHint": "提前加载 0–10 页，同时控制所有画廊共用的下载图片并发数。设为 0 时关闭阅读预加载，下载按单张进行。",
 
   "settings.site.tagDb": "标签数据库",
   "settings.site.tagDbOk": "{n} 条条目 · 版本 {v}",
@@ -912,6 +924,7 @@ const zh: Record<TKey, string> = {
   "settings.network.ehentai": "E-Hentai",
   "settings.network.exhentai": "ExHentai",
   "settings.network.proxyType": "代理类型",
+  "settings.network.socksDnsHint": "目标域名由 SOCKS5 代理解析，不使用本地 hosts 自定义解析或 DoH。",
   "settings.network.proxyNone": "无",
   "settings.network.proxyHost": "代理地址",
   "settings.network.proxyPort": "代理端口",

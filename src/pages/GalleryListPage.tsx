@@ -13,6 +13,7 @@ import { useTagAutocomplete } from "../components/search/tag-autocomplete";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { Input } from "../components/ui/input";
+import { Tabs } from "../components/ui/tabs";
 import { Tooltip } from "../components/ui/tooltip";
 import {
   checkSignIn,
@@ -27,19 +28,23 @@ import { useT } from "../lib/i18n";
 import {
   DEFAULT_LIST_PARAMS,
   type GalleryInfo,
-  type ListParams
+  type ListParams,
+  type ToplistTimespan,
 } from "../lib/types";
 import { useDebounced } from "../lib/use-debounced";
 import { useToastedMutation } from "../lib/use-toasted-mutation";
 import { cn } from "../lib/utils";
 
+const TOPLIST_TIMESPANS: ToplistTimespan[] = ["yesterday", "month", "year", "all"];
+
 interface SavedListState {
   params: ListParams;
   searchInput: string;
   startPage: number;
+  timespan: ToplistTimespan;
 }
 
-/** Per-mode list state (search text, filters, jump target) so navigating
+/** Per-mode list state (search text, filters, jump target, toplist timespan) so navigating
  * into a gallery/reader and back restores the exact previous state. */
 function loadListState(mode: string, entry: string): SavedListState | null {
   try {
@@ -53,6 +58,7 @@ function loadListState(mode: string, entry: string): SavedListState | null {
       params: { ...DEFAULT_LIST_PARAMS, ...parsed.params },
       searchInput: parsed.searchInput,
       startPage: Number(parsed.startPage) || 0,
+      timespan: parsed.timespan && TOPLIST_TIMESPANS.includes(parsed.timespan) ? parsed.timespan : "month",
     };
   } catch {
     return null;
@@ -72,6 +78,7 @@ export function GalleryListPage({ mode }: { mode: ListMode }) {
   const t = useT();
   const location = useLocation();
   const [saved] = useState(() => loadListState(mode, location.key));
+  const [timespan, setTimespan] = useState<ToplistTimespan>(saved?.timespan ?? "month");
   const [params, setParams] = useState<ListParams>(() => ({ ...(saved?.params ?? DEFAULT_LIST_PARAMS), search: new URLSearchParams(location.search).get("search") ?? saved?.searchInput ?? "" }));
   const [searchInput, setSearchInput] = useState<string>(
     () => new URLSearchParams(window.location.search).get("search") ?? saved?.searchInput ?? "",
@@ -140,8 +147,8 @@ export function GalleryListPage({ mode }: { mode: ListMode }) {
 
   // persist the browsing state so back-navigation restores it verbatim
   useEffect(() => {
-    saveListState(mode, location.key, { params, searchInput, startPage });
-  }, [mode, location.key, params, searchInput, startPage]);
+    saveListState(mode, location.key, { params, searchInput, startPage, timespan });
+  }, [mode, location.key, params, searchInput, startPage, timespan]);
 
   useEffect(() => {
     const onFocus = () => searchRef.current?.focus();
@@ -150,8 +157,8 @@ export function GalleryListPage({ mode }: { mode: ListMode }) {
   }, []);
 
   const query = useInfiniteQuery({
-    queryKey: ["gallery-list", mode, params, startPage],
-    queryFn: ({ pageParam }) => getGalleryList({ ...params, page: pageParam }, mode),
+    queryKey: ["gallery-list", mode, params, startPage, timespan],
+    queryFn: ({ pageParam }) => getGalleryList({ ...params, page: pageParam }, mode, timespan),
     initialPageParam: startPage as ListPage,
     getNextPageParam: (last, _pages, _param, params) => nextListPage(last.nextPage, params),
     retry: 1,
@@ -184,8 +191,8 @@ export function GalleryListPage({ mode }: { mode: ListMode }) {
     }
     return out;
   }, [query.data]);
-  // distinct searches restore their own scroll offset on back-navigation
-  const scrollKey = `${mode}|${location.pathname}${location.search}|${JSON.stringify(params)}|${startPage}`;
+  // Distinct searches and toplist timespans restore their own scroll offset.
+  const scrollKey = `${mode}|${location.pathname}${location.search}|${JSON.stringify(params)}|${startPage}${mode === "toplist" ? `|${timespan}` : ""}`;
   const activeCatCount = params.categories?.length ?? 0;
   const advActive =
     params.minRating != null ||
@@ -206,6 +213,21 @@ export function GalleryListPage({ mode }: { mode: ListMode }) {
 
       {/* toolbar */}
       <div className="flex shrink-0 flex-col gap-2 border-b border-border px-4 pb-3 pt-3">
+        {mode === "toplist" && (
+          <Tabs
+            className="self-start"
+            tabs={TOPLIST_TIMESPANS.map((value) => ({ value, label: t(`toplist.${value}`) }))}
+            value={timespan}
+            onValueChange={(value) => {
+              const next = TOPLIST_TIMESPANS.find((span) => span === value);
+              if (!next || next === timespan) return;
+              setTimespan(next);
+              setStartPage(0);
+              setJumpValue("1");
+              setImageResults(null);
+            }}
+          />
+        )}
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative w-full min-w-0 sm:w-auto sm:flex-1">
             <Search
@@ -374,6 +396,7 @@ export function GalleryListPage({ mode }: { mode: ListMode }) {
         </>
       ) : (
         <GalleryGrid
+          key={timespan}
           className="flex-1"
           scrollKey={scrollKey}
           galleries={galleries}

@@ -60,8 +60,12 @@ export interface Comment {
 export interface PreviewPage {
   index: number;
   thumb: string;
+  /** Crop dimensions for a sprite, or 0 for a standalone image. */
   width: number;
   height: number;
+  /** Nonnegative pixel coordinates within the original image. */
+  xOffset: number;
+  yOffset: number;
 }
 
 export interface PreviewSet {

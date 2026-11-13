@@ -20,6 +20,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use tokio::io::AsyncWriteExt;
+
 use crate::core::error::EhError;
 use crate::core::EhClient;
 use crate::http_images::http_url;
@@ -93,6 +95,39 @@ struct CacheInner {
     entries: HashMap<String, CacheEntry>,
     total: u64,
     clock: u64,
+}
+
+/// A private staging file removed if its write or publication fails, or if
+/// the store future is cancelled. Its leading dot keeps it out of the index.
+struct PendingCacheFile {
+    path: PathBuf,
+}
+
+impl PendingCacheFile {
+    fn create(dir: &Path, key: &str) -> std::io::Result<(Self, std::fs::File)> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(".{key}.{}.{}.tmp", std::process::id(), id));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => return Ok((Self { path }, file)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl Drop for PendingCacheFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// On-disk LRU cache rooted at a fixed directory.
@@ -190,14 +225,37 @@ impl ImageCache {
         let key = cache_key(url);
         let file_name = format!("{key}.{extension}");
         let path = self.dir.join(&file_name);
-        let tmp = self.dir.join(format!("{key}.tmp"));
-        tokio::fs::write(&tmp, bytes).await?;
-        tokio::fs::rename(&tmp, &path).await?;
+        let (tmp, file) = PendingCacheFile::create(&self.dir, &key)?;
+        let mut file = tokio::fs::File::from_std(file);
+        file.write_all(bytes).await?;
+        file.flush().await?;
+        drop(file);
 
+        // Publish and update the index together so concurrent stores cannot
+        // leave the file from one write indexed with another write's size.
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| EhError::Db("cache lock poisoned".into()))?;
+        std::fs::rename(&tmp.path, &path)?;
+        if let Some(old) = inner
+            .entries
+            .get(&key)
+            .filter(|old| old.file_name != file_name)
+        {
+            if let Err(err) = std::fs::remove_file(self.dir.join(&old.file_name)) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    // Keep the previous index entry if its file cannot be removed.
+                    if let Err(rollback_err) = std::fs::remove_file(&path) {
+                        return Err(EhError::Eh(format!(
+                            "io error removing previous cache file: {err}; \
+                             could not remove replacement: {rollback_err}"
+                        )));
+                    }
+                    return Err(err.into());
+                }
+            }
+        }
         if let Some(old) = inner.entries.remove(&key) {
             inner.total = inner.total.saturating_sub(old.size);
         }
@@ -222,11 +280,11 @@ impl ImageCache {
     /// goes, so the cap is not re-hit immediately on the next stores; the
     /// single pass always continues until the total is under the cap.
     fn evict_if_needed(&self) -> Result<(), EhError> {
-        let max = self.max_bytes();
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| EhError::Db("cache lock poisoned".into()))?;
+        let max = self.max_bytes();
         if inner.total <= max {
             return Ok(());
         }
@@ -239,13 +297,20 @@ impl ImageCache {
         victims.sort_by_key(|(_, atime)| *atime);
         let mut freed = 0u64;
         for (key, _) in victims {
-            if freed >= target_free && inner.total - freed <= max {
+            // `inner.total` already excludes every entry freed so far.
+            if freed >= target_free && inner.total <= max {
                 break;
+            }
+            if let Some(entry) = inner.entries.get(&key) {
+                if let Err(err) = std::fs::remove_file(self.dir.join(&entry.file_name)) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        return Err(err.into());
+                    }
+                }
             }
             if let Some(entry) = inner.entries.remove(&key) {
                 freed += entry.size;
                 inner.total = inner.total.saturating_sub(entry.size);
-                let _ = std::fs::remove_file(self.dir.join(&entry.file_name));
             }
         }
         Ok(())
@@ -289,6 +354,243 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn review_cache_cap_reduction_must_respect_new_limit() {
+        let dir = temp_dir("review-shrink");
+        let cache = ImageCache::open(dir.clone(), 1000).unwrap();
+        for n in 0..3 {
+            cache
+                .store(&format!("https://review/{n}.jpg"), &[0; 100], "jpg")
+                .await
+                .unwrap();
+        }
+        cache.set_max_bytes(100).unwrap();
+        let total = cache.inner.lock().unwrap().total;
+        assert!(
+            total <= 100,
+            "new limit 100 bytes, actual cached bytes {total}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn review_concurrent_same_url_stores_must_both_succeed() {
+        let dir = temp_dir("review-concurrent");
+        let cache = ImageCache::open(dir.clone(), 1000).unwrap();
+        let (a, b) = tokio::join!(
+            cache.store("https://review/same.jpg", &[1; 100], "jpg"),
+            cache.store("https://review/same.jpg", &[1; 100], "jpg")
+        );
+        assert!(a.is_ok() && b.is_ok(), "concurrent stores: {a:?}; {b:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_same_url_preserves_content_and_single_index_entry() {
+        use std::sync::Arc;
+
+        let dir = temp_dir("concurrent-content");
+        let cache = Arc::new(ImageCache::open(dir.clone(), DEFAULT_MAX_BYTES).unwrap());
+        let barrier = Arc::new(tokio::sync::Barrier::new(24));
+        let url = "https://review/same";
+        let mut tasks = Vec::new();
+        for n in 0..24u8 {
+            let cache = Arc::clone(&cache);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                let bytes = vec![n + 1; 4096 + usize::from(n) * 131];
+                let ext = if n.is_multiple_of(2) { "jpg" } else { "png" };
+                barrier.wait().await;
+                cache.store(url, &bytes, ext).await
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+
+        let path = cache.get(url).unwrap().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let n = bytes[0] - 1;
+        assert!(n < 24);
+        assert_eq!(bytes, vec![n + 1; 4096 + usize::from(n) * 131]);
+        assert_eq!(
+            path.extension().unwrap(),
+            if n.is_multiple_of(2) { "jpg" } else { "png" }
+        );
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(files.len(), 1, "old extensions or staging files remain");
+        {
+            let inner = cache.inner.lock().unwrap();
+            assert_eq!(inner.entries.len(), 1);
+            assert_eq!(inner.total, bytes.len() as u64);
+            assert_eq!(inner.entries[&cache_key(url)].size, bytes.len() as u64);
+        }
+        drop(cache);
+        let reopened = ImageCache::open(dir.clone(), DEFAULT_MAX_BYTES).unwrap();
+        assert_eq!(reopened.inner.lock().unwrap().total, bytes.len() as u64);
+        assert_eq!(
+            std::fs::read(reopened.get(url).unwrap().unwrap()).unwrap(),
+            bytes
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_different_urls_can_stage_before_either_publishes() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = temp_dir("concurrent-distinct");
+        let cache = Arc::new(ImageCache::open(dir.clone(), DEFAULT_MAX_BYTES).unwrap());
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lock_cache = Arc::clone(&cache);
+        let lock_thread = std::thread::spawn(move || {
+            let _guard = lock_cache.inner.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.await.unwrap();
+
+        let first_cache = Arc::clone(&cache);
+        let first = tokio::spawn(async move {
+            first_cache
+                .store("https://review/a", &[1; 65536], "jpg")
+                .await
+        });
+        let second_cache = Arc::clone(&cache);
+        let second = tokio::spawn(async move {
+            second_cache
+                .store("https://review/b", &[2; 65536], "png")
+                .await
+        });
+        let both_staged = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let count = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .flatten()
+                    .filter(|entry| {
+                        entry.file_name().to_string_lossy().starts_with('.')
+                            && entry
+                                .metadata()
+                                .map(|meta| meta.len() == 65536)
+                                .unwrap_or(false)
+                    })
+                    .count();
+                if count == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        release_tx.send(()).unwrap();
+        lock_thread.join().unwrap();
+        let first = first.await.unwrap().unwrap();
+        let second = second.await.unwrap().unwrap();
+        assert!(
+            both_staged.is_ok(),
+            "different URLs did not stage independently"
+        );
+        assert_eq!(std::fs::read(first).unwrap(), vec![1; 65536]);
+        assert_eq!(std::fs::read(second).unwrap(), vec![2; 65536]);
+        assert_eq!(cache.inner.lock().unwrap().total, 2 * 65536);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_publish_cleans_staging_and_preserves_previous_entry() {
+        let dir = temp_dir("publish-failure");
+        let cache = ImageCache::open(dir.clone(), DEFAULT_MAX_BYTES).unwrap();
+        let url = "https://review/failure";
+        let original = cache.store(url, &[7; 100], "jpg").await.unwrap();
+        let blocked = dir.join(format!("{}.png", cache_key(url)));
+        std::fs::create_dir(&blocked).unwrap();
+
+        assert!(cache.store(url, &[9; 200], "png").await.is_err());
+        assert_eq!(cache.get(url).unwrap().unwrap(), original);
+        assert_eq!(std::fs::read(original).unwrap(), vec![7; 100]);
+        assert_eq!(cache.inner.lock().unwrap().total, 100);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_old_extension_removal_rolls_back_replacement() {
+        let dir = temp_dir("old-removal-failure");
+        let cache = ImageCache::open(dir.clone(), DEFAULT_MAX_BYTES).unwrap();
+        let url = "https://review/old-removal";
+        let original = cache.store(url, &[7; 100], "jpg").await.unwrap();
+        std::fs::remove_file(&original).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        let replacement = dir.join(format!("{}.png", cache_key(url)));
+
+        assert!(cache.store(url, &[9; 200], "png").await.is_err());
+        assert!(!replacement.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(cache.get(url).unwrap().is_none());
+        assert_eq!(cache.inner.lock().unwrap().total, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_store_removes_its_staging_file() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = temp_dir("cancel-store");
+            let cache = ImageCache::open(dir.clone(), DEFAULT_MAX_BYTES).unwrap();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            started_rx.await.unwrap();
+
+            // Keep the filesystem worker busy so store pauses after creating
+            // its staging file and before its background write can finish.
+            let bytes = vec![42; 65536];
+            let mut store = Box::pin(cache.store("https://review/cancel", &bytes, "jpg"));
+            let poll = std::future::poll_fn(|cx| Poll::Ready(store.as_mut().poll(cx))).await;
+            assert!(poll.is_pending());
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            drop(store);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            assert!(cache.get("https://review/cancel").unwrap().is_none());
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn staged_file_is_not_indexed_and_is_removed_on_drop() {
+        use std::io::Write;
+
+        let dir = temp_dir("staging");
+        let url = "https://review/staging";
+        let (pending, mut file) = PendingCacheFile::create(&dir, &cache_key(url)).unwrap();
+        file.write_all(&[1; 20]).unwrap();
+        let cache = ImageCache::open(dir.clone(), DEFAULT_MAX_BYTES).unwrap();
+        assert!(cache.get(url).unwrap().is_none());
+        assert_eq!(cache.inner.lock().unwrap().total, 0);
+        let path = pending.path.clone();
+        drop(file);
+        drop(pending);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -395,6 +697,170 @@ mod tests {
         assert!(cache.get("https://x/14.jpg").unwrap().is_some());
         assert!(cache.get("https://x/0.jpg").unwrap().is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn eviction_large_shrink_respects_lru_with_unequal_sizes() {
+        let dir = temp_dir("evict-unequal");
+        let cache = ImageCache::open(dir.clone(), 1000).unwrap();
+        let entries = [
+            ("https://x/a.jpg", 10),
+            ("https://x/b.jpg", 70),
+            ("https://x/c.jpg", 5),
+            ("https://x/d.jpg", 90),
+            ("https://x/e.jpg", 25),
+        ];
+        let mut paths = Vec::new();
+        for &(url, size) in &entries {
+            paths.push(cache.store(url, &vec![0; size], "jpg").await.unwrap());
+        }
+        // Make the first entry the newest; eviction must start with b.
+        assert!(cache.get(entries[0].0).unwrap().is_some());
+
+        cache.set_max_bytes(60).unwrap();
+
+        assert_eq!(cache.inner.lock().unwrap().total, 35);
+        for index in [0, 4] {
+            assert!(paths[index].is_file());
+            assert!(cache.get(entries[index].0).unwrap().is_some());
+        }
+        for index in [1, 2, 3] {
+            assert!(!paths[index].exists());
+            assert!(cache.get(entries[index].0).unwrap().is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn eviction_large_shrink_handles_freed_exceeding_remaining() {
+        let dir = temp_dir("evict-underflow");
+        let cache = ImageCache::open(dir.clone(), 1000).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..3 {
+            paths.push(
+                cache
+                    .store(&format!("https://x/{i}.jpg"), &[0; 100], "jpg")
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        cache.set_max_bytes(1).unwrap();
+
+        assert_eq!(cache.inner.lock().unwrap().total, 0);
+        assert!(paths.iter().all(|path| !path.exists()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn eviction_zero_cap_removes_all_positive_size_files() {
+        let dir = temp_dir("evict-zero");
+        let cache = ImageCache::open(dir.clone(), 1000).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..4 {
+            paths.push(
+                cache
+                    .store(&format!("https://x/{i}.jpg"), &[0; 8], "jpg")
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        cache.set_max_bytes(0).unwrap();
+
+        assert_eq!(cache.inner.lock().unwrap().total, 0);
+        for (i, path) in paths.iter().enumerate() {
+            assert!(!path.exists());
+            assert!(cache.get(&format!("https://x/{i}.jpg")).unwrap().is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn eviction_frees_ten_percent_even_after_reaching_cap() {
+        let dir = temp_dir("evict-fraction");
+        let cache = ImageCache::open(dir.clone(), 100).unwrap();
+        let mut small_paths = Vec::new();
+        for i in 0..3 {
+            small_paths.push(
+                cache
+                    .store(&format!("https://x/small-{i}.jpg"), &[0; 4], "jpg")
+                    .await
+                    .unwrap(),
+            );
+        }
+        let large_path = cache
+            .store("https://x/large.jpg", &[0; 88], "jpg")
+            .await
+            .unwrap();
+        assert_eq!(cache.inner.lock().unwrap().total, 100);
+        assert!(small_paths.iter().all(|path| path.is_file()));
+
+        let newest_path = cache
+            .store("https://x/newest.jpg", &[0; 1], "jpg")
+            .await
+            .unwrap();
+
+        assert_eq!(cache.inner.lock().unwrap().total, 89);
+        assert!(small_paths.iter().all(|path| !path.exists()));
+        assert!(large_path.is_file());
+        assert!(newest_path.is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn eviction_keeps_accounting_if_removal_fails() {
+        let dir = temp_dir("evict-remove-error");
+        let cache = ImageCache::open(dir.clone(), 100).unwrap();
+        let url = "https://x/unremovable.jpg";
+        let path = cache.store(url, &[0; 8], "jpg").await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        assert!(cache.set_max_bytes(0).is_err());
+
+        let inner = cache.inner.lock().unwrap();
+        assert_eq!(inner.total, 8);
+        assert!(inner.entries.contains_key(&cache_key(url)));
+        drop(inner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn eviction_discards_already_missing_files() {
+        let dir = temp_dir("evict-missing");
+        let cache = ImageCache::open(dir.clone(), 100).unwrap();
+        let first = cache
+            .store("https://x/missing.jpg", &[0; 8], "jpg")
+            .await
+            .unwrap();
+        let second = cache
+            .store("https://x/present.jpg", &[0; 8], "jpg")
+            .await
+            .unwrap();
+        std::fs::remove_file(first).unwrap();
+
+        cache.set_max_bytes(0).unwrap();
+
+        assert_eq!(cache.inner.lock().unwrap().total, 0);
+        assert!(!second.exists());
+        assert!(cache.inner.lock().unwrap().entries.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn eviction_removes_oversized_entry_on_open() {
+        let dir = temp_dir("evict-oversized");
+        let url = "https://x/oversized.jpg";
+        let path = dir.join(format!("{}.jpg", cache_key(url)));
+        std::fs::write(&path, [0; 101]).unwrap();
+
+        let cache = ImageCache::open(dir.clone(), 100).unwrap();
+
+        assert_eq!(cache.inner.lock().unwrap().total, 0);
+        assert!(!path.exists());
+        assert!(cache.get(url).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

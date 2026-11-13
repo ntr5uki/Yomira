@@ -73,6 +73,90 @@ impl PageSource for MockSource {
     }
 }
 
+struct FetchRequest {
+    gid: u64,
+    token: String,
+    index: i32,
+    release: tokio::sync::oneshot::Sender<()>,
+}
+
+/// Each fetch is controlled by the test, without timers or a network.
+struct ControlledSource {
+    requests: tokio::sync::mpsc::UnboundedSender<FetchRequest>,
+}
+
+impl PageSource for ControlledSource {
+    fn resolve_page<'a>(
+        &'a self,
+        gid: u64,
+        token: &'a str,
+        index: i32,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<crate::download::spider::ResolvedPage, EhError>> + Send + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            Ok(crate::download::spider::ResolvedPage {
+                image_url: format!("{gid}/{token}/{index}"),
+                referer: String::new(),
+                ptoken: Some(format!("pt{index}")),
+            })
+        })
+    }
+
+    fn fetch_image<'a>(
+        &'a self,
+        image_url: &'a str,
+        _referer: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchedImage, EhError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut parts = image_url.split('/');
+            let gid = parts.next().unwrap().parse().unwrap();
+            let token = parts.next().unwrap().to_owned();
+            let index = parts.next().unwrap().parse().unwrap();
+            let (release, blocked) = tokio::sync::oneshot::channel();
+            self.requests
+                .send(FetchRequest {
+                    gid,
+                    token,
+                    index,
+                    release,
+                })
+                .expect("test is receiving fetch requests");
+            blocked.await.expect("test releases the fetch");
+            Ok(FetchedImage {
+                bytes: image_url.as_bytes().to_vec(),
+                extension: "jpg".into(),
+            })
+        })
+    }
+}
+
+fn controlled_source() -> (
+    Arc<ControlledSource>,
+    tokio::sync::mpsc::UnboundedReceiver<FetchRequest>,
+) {
+    let (requests, receiver) = tokio::sync::mpsc::unbounded_channel();
+    (Arc::new(ControlledSource { requests }), receiver)
+}
+
+async fn next_fetch(
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<FetchRequest>,
+) -> FetchRequest {
+    tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("timed out waiting for a fetch")
+        .expect("source stopped before a fetch")
+}
+
+async fn join_worker(worker: tokio::task::JoinHandle<()>) {
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("timed out waiting for worker")
+        .expect("worker failed");
+}
+
 fn temp_dir(name: &str) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let unique = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -115,6 +199,449 @@ async fn wait_for(mut check: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("condition not met within the timeout");
+}
+
+#[test]
+fn review_pause_resume_must_not_claim_gallery_while_old_worker_is_active() {
+    let (_dir, manager) = test_manager("review-pause-resume", Arc::new(MockSource::new()));
+    manager.enqueue(info(42, 3), None).unwrap();
+    let (_old_item, old_cancel) = manager.claim().expect("first worker claims gallery");
+    manager.pause(42).unwrap();
+    assert!(old_cancel.load(Ordering::Relaxed));
+    manager.start(42).unwrap();
+    assert!(
+        manager.claim().is_none(),
+        "a second worker can claim gid 42 before the cancelled worker exits"
+    );
+}
+
+#[tokio::test]
+async fn review_old_worker_must_not_overwrite_resumed_download_state() {
+    let (_dir, manager) = test_manager("review-old-worker", Arc::new(MockSource::new()));
+    manager.enqueue(info(42, 3), None).unwrap();
+    let (old_item, old_cancel) = manager.claim().unwrap();
+    manager.pause(42).unwrap();
+    manager.start(42).unwrap();
+    assert!(manager.claim().is_none());
+    manager.process(old_item.clone(), old_cancel.clone()).await;
+    assert_eq!(
+        manager.get(42).unwrap().state,
+        DownloadState::Queued,
+        "the old cancelled worker overwrote the resume request"
+    );
+    assert_eq!(
+        manager.inner.store.list().unwrap()[0].state,
+        DownloadState::Queued.to_db()
+    );
+
+    let (new_item, new_cancel) = manager
+        .claim()
+        .expect("resumed worker can now claim gallery");
+    // A stale completion must not unregister or change the newer run.
+    manager.process(old_item, old_cancel).await;
+    assert_eq!(
+        manager.get(42).unwrap().state,
+        DownloadState::Downloading,
+        "the old cancelled worker overwrote the resumed worker's state"
+    );
+    assert!(Arc::ptr_eq(
+        &manager.cancels_lock().get(&42).unwrap().cancel,
+        &new_cancel
+    ));
+    manager.process(new_item, new_cancel).await;
+    assert_eq!(manager.get(42).unwrap().state, DownloadState::Done);
+}
+
+#[test]
+fn blocked_gid_does_not_prevent_other_galleries_from_being_claimed() {
+    let (_dir, manager) = test_manager("blocked-gid", Arc::new(MockSource::new()));
+    manager.enqueue(info(42, 1), None).unwrap();
+    let (_old_item, old_cancel) = manager.claim().unwrap();
+    manager.pause(42).unwrap();
+    manager.start(42).unwrap();
+    for gid in 43..=45 {
+        manager.enqueue(info(gid, 1), None).unwrap();
+    }
+    let claimed: Vec<_> = (0..WORKER_COUNT)
+        .map(|_| manager.claim().expect("another gid is claimable").0.gid)
+        .collect();
+    assert_eq!(claimed, vec![43, 44, 45]);
+    assert!(manager.claim().is_none());
+    assert!(old_cancel.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn pause_resume_wakes_a_waiting_worker_and_finishes() {
+    let (source, mut requests) = controlled_source();
+    let (_dir, manager) = test_manager("resume-wakeup", source);
+    manager.enqueue(info(42, 1), None).unwrap();
+    let (old_item, old_cancel) = manager.claim().unwrap();
+    let old_manager = manager.clone();
+    let old_worker = tokio::spawn(async move { old_manager.process(old_item, old_cancel).await });
+    let first = next_fetch(&mut requests).await;
+    assert_eq!((first.gid, first.index), (42, 0));
+
+    manager.pause(42).unwrap();
+    manager.start(42).unwrap();
+    manager.pause(42).unwrap();
+    manager.start(42).unwrap();
+    assert_eq!(manager.get(42).unwrap().state, DownloadState::Queued);
+    assert!(manager.claim().is_none());
+
+    // Drain the enqueue/start permit, then poll a real worker step until it
+    // is registered and waiting on the still-active gid.
+    tokio::time::timeout(Duration::from_secs(5), manager.inner.notify.notified())
+        .await
+        .expect("enqueue/start did not leave a notification permit");
+    let mut waiting_worker = Box::pin(manager.worker_step());
+    std::future::poll_fn(|cx| {
+        assert!(waiting_worker.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    // The blocked request is never released: cancellation itself must let
+    // the old run exit and wake a worker waiting for this gid.
+    join_worker(old_worker).await;
+    assert!(first.release.send(()).is_err());
+    assert_eq!(manager.get(42).unwrap().state, DownloadState::Queued);
+    tokio::time::timeout(Duration::from_secs(5), waiting_worker)
+        .await
+        .expect("worker was not woken when the old run exited");
+
+    let resumed_manager = manager.clone();
+    let resumed_worker = tokio::spawn(async move { resumed_manager.worker_step().await });
+    let resumed = next_fetch(&mut requests).await;
+    assert_eq!((resumed.gid, resumed.index), (42, 0));
+    resumed.release.send(()).unwrap();
+    join_worker(resumed_worker).await;
+    let item = manager.get(42).unwrap();
+    assert_eq!(item.state, DownloadState::Done);
+    assert_eq!(item.finished_pages, 1);
+    assert_eq!(
+        manager.inner.store.list().unwrap()[0].state,
+        DownloadState::Done.to_db()
+    );
+}
+
+#[tokio::test]
+async fn three_workers_download_different_galleries_concurrently() {
+    let (source, mut requests) = controlled_source();
+    let (_dir, manager) = test_manager("parallel-galleries", source);
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let workers: Vec<_> = (0..WORKER_COUNT)
+        .map(|_| {
+            let manager = manager.clone();
+            let ready_tx = ready_tx.clone();
+            let done_tx = done_tx.clone();
+            tokio::spawn(async move {
+                let mut first_wait = Box::pin(manager.worker_step());
+                std::future::poll_fn(|cx| {
+                    assert!(first_wait.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                ready_tx.send(()).unwrap();
+                first_wait.await;
+                loop {
+                    manager.worker_step().await;
+                    if manager
+                        .list()
+                        .iter()
+                        .all(|item| item.state == DownloadState::Done)
+                    {
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                }
+            })
+        })
+        .collect();
+    for _ in 0..WORKER_COUNT {
+        tokio::time::timeout(Duration::from_secs(5), ready_rx.recv())
+            .await
+            .expect("worker did not start waiting")
+            .expect("worker stopped before waiting");
+    }
+    for gid in 1..=3 {
+        manager.enqueue(info(gid, 1), None).unwrap();
+    }
+
+    // No fetch can finish until all three have started.
+    let mut pending = Vec::new();
+    for _ in 0..WORKER_COUNT {
+        pending.push(next_fetch(&mut requests).await);
+    }
+    let mut gids: Vec<_> = pending.iter().map(|request| request.gid).collect();
+    gids.sort_unstable();
+    assert_eq!(gids, vec![1, 2, 3]);
+    for request in pending {
+        request.release.send(()).unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+        .await
+        .expect("galleries did not finish")
+        .expect("workers stopped before completion");
+    assert!(manager
+        .list()
+        .iter()
+        .all(|item| item.state == DownloadState::Done));
+    for worker in workers {
+        worker.abort();
+    }
+}
+
+#[tokio::test]
+async fn remove_and_readd_same_gid_waits_for_old_worker_without_stale_writes() {
+    let (source, mut requests) = controlled_source();
+    let (_dir, manager) = test_manager("remove-readd", source);
+    let mut original = info(42, 1);
+    original.token = "old".into();
+    let old_dir = manager
+        .enqueue(original, None)
+        .unwrap()
+        .dir_path(&manager.root());
+    let (old_item, old_cancel) = manager.claim().unwrap();
+    let old_manager = manager.clone();
+    let old_worker = tokio::spawn(async move { old_manager.process(old_item, old_cancel).await });
+    let old_fetch = next_fetch(&mut requests).await;
+    assert_eq!(old_fetch.token, "old");
+
+    manager.remove(42, true).unwrap();
+    assert!(!old_dir.exists());
+    let mut replacement = info(42, 1);
+    replacement.token = "new".into();
+    let new_item = manager.enqueue(replacement, None).unwrap();
+    assert_eq!(new_item.state, DownloadState::Queued);
+    assert!(manager.claim().is_none());
+    let _ = old_fetch.release.send(());
+    join_worker(old_worker).await;
+
+    let queued = manager.get(42).unwrap();
+    assert_eq!(queued.state, DownloadState::Queued);
+    assert_eq!(queued.finished_pages, 0);
+    assert_eq!(
+        manager.inner.store.list().unwrap()[0].state,
+        DownloadState::Queued.to_db()
+    );
+    let den = GalleryDen::at(queued.dir_path(&manager.root()));
+    assert_eq!(
+        den.count_pages(),
+        0,
+        "old image must not reach the new entry"
+    );
+    assert_eq!(
+        SpiderInfo::read(&den.path().join(SPIDER_INFO_FILENAME))
+            .unwrap()
+            .unwrap()
+            .token,
+        "new"
+    );
+
+    let resumed_manager = manager.clone();
+    let resumed_worker = tokio::spawn(async move { resumed_manager.worker_step().await });
+    let new_fetch = next_fetch(&mut requests).await;
+    assert_eq!(new_fetch.token, "new");
+    new_fetch.release.send(()).unwrap();
+    join_worker(resumed_worker).await;
+    assert_eq!(manager.get(42).unwrap().state, DownloadState::Done);
+    assert_eq!(
+        std::fs::read(den.find_page(0).unwrap()).unwrap(),
+        b"42/new/0"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_fetch_cannot_write_after_returning() {
+    let (source, mut requests) = controlled_source();
+    let root = temp_dir("cancelled-fetch");
+    let den = GalleryDen::open(&root, "42-Title 42").unwrap();
+    let path = den.path().to_path_buf();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
+    let worker = tokio::spawn(async move {
+        let mut info = SpiderInfo::new(42, "old", 1, 1, 1);
+        spider::run_gallery(
+            source,
+            &den,
+            42,
+            "old",
+            1,
+            0,
+            &mut info,
+            worker_cancel,
+            PageConcurrency::new(1),
+            &Mutex::new(()),
+            &|_| panic!("cancelled page reported progress"),
+        )
+        .await
+    });
+    let request = next_fetch(&mut requests).await;
+    cancel.store(true, Ordering::Relaxed);
+    request.release.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("cancelled fetch did not finish")
+        .expect("worker failed");
+    assert!(matches!(result, Err(EhError::Cancelled)));
+    assert_eq!(GalleryDen::at(path).count_pages(), 0);
+}
+
+#[tokio::test]
+async fn pause_cancels_outstanding_lookahead() {
+    struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+    struct LookaheadSource {
+        resolve_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        fetch_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        resolve_dropped: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+    impl PageSource for LookaheadSource {
+        fn resolve_page<'a>(
+            &'a self,
+            _gid: u64,
+            _token: &'a str,
+            index: i32,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<crate::download::spider::ResolvedPage, EhError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if index == 1 {
+                    let _dropped = DropSignal(self.resolve_dropped.lock().unwrap().take());
+                    self.resolve_started
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap()
+                        .send(())
+                        .unwrap();
+                    std::future::pending::<()>().await;
+                }
+                Ok(crate::download::spider::ResolvedPage {
+                    image_url: "unused".into(),
+                    referer: String::new(),
+                    ptoken: None,
+                })
+            })
+        }
+
+        fn fetch_image<'a>(
+            &'a self,
+            _image_url: &'a str,
+            _referer: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<FetchedImage, EhError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.fetch_started
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(())
+                    .unwrap();
+                std::future::pending().await
+            })
+        }
+    }
+
+    let (resolve_started, resolve_wait) = tokio::sync::oneshot::channel();
+    let (fetch_started, fetch_wait) = tokio::sync::oneshot::channel();
+    let (resolve_dropped, drop_wait) = tokio::sync::oneshot::channel();
+    let source = Arc::new(LookaheadSource {
+        resolve_started: Mutex::new(Some(resolve_started)),
+        fetch_started: Mutex::new(Some(fetch_started)),
+        resolve_dropped: Mutex::new(Some(resolve_dropped)),
+    });
+    let (_dir, manager) = test_manager("cancel-lookahead", source);
+    manager.enqueue(info(42, 2), None).unwrap();
+    let (item, cancel) = manager.claim().unwrap();
+    let worker_manager = manager.clone();
+    let worker = tokio::spawn(async move { worker_manager.process(item, cancel).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        resolve_wait.await.unwrap();
+        fetch_wait.await.unwrap();
+    })
+    .await
+    .expect("fetch and lookahead did not start");
+
+    manager.pause(42).unwrap();
+    join_worker(worker).await;
+    tokio::time::timeout(Duration::from_secs(5), drop_wait)
+        .await
+        .expect("lookahead was not cancelled")
+        .unwrap();
+    assert_eq!(manager.get(42).unwrap().state, DownloadState::Paused);
+}
+
+#[tokio::test]
+async fn remove_waits_for_an_active_file_write() {
+    let (_dir, manager) = test_manager("remove-write-lock", Arc::new(MockSource::new()));
+    let item = manager.enqueue(info(42, 1), None).unwrap();
+    let path = item.dir_path(&manager.root());
+    let (old_item, old_cancel) = manager.claim().unwrap();
+    let (files, cancelled) = {
+        let active = manager.cancels_lock();
+        let active = active.get(&42).unwrap();
+        (active.files.clone(), active.cancelled.clone())
+    };
+    let (write_started, writing) = tokio::sync::oneshot::channel();
+    let (release_write, release) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _write_guard = files.lock().unwrap();
+        let _ = write_started.send(());
+        let _ = release.recv();
+    });
+    writing.await.unwrap();
+    let notified = cancelled.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    let (done, mut removed) = tokio::sync::oneshot::channel();
+    let remove_manager = manager.clone();
+    let thread = std::thread::spawn(move || {
+        let _ = done.send(remove_manager.remove(42, true));
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), notified)
+        .await
+        .expect("remove did not cancel the old worker");
+    assert!(matches!(
+        removed.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(path.exists());
+    release_write.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), removed)
+        .await
+        .expect("remove did not finish after the write")
+        .unwrap()
+        .unwrap();
+    thread.join().unwrap();
+    writer.join().unwrap();
+    assert!(!path.exists());
+    manager.process(old_item, old_cancel).await;
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn removed_worker_does_not_recreate_directory_when_it_has_not_started() {
+    let (_dir, manager) = test_manager("remove-before-start", Arc::new(MockSource::new()));
+    let item = manager.enqueue(info(42, 1), None).unwrap();
+    let path = item.dir_path(&manager.root());
+    let (old_item, old_cancel) = manager.claim().unwrap();
+    manager.remove(42, true).unwrap();
+    manager.process(old_item, old_cancel).await;
+    assert!(!path.exists());
+    assert!(manager.get(42).is_none());
 }
 
 #[test]
@@ -482,7 +1009,17 @@ async fn worker_marks_failures_and_keeps_partial_pages() {
     })
     .await;
     let item = manager.get(7).unwrap();
-    assert_eq!(item.finished_pages, 1);
+    let den = GalleryDen::at(item.dir_path(&manager.root()));
+    let saved = den.available_pages(item.pages);
+    assert_eq!(item.finished_pages, saved.len() as i32);
+    assert!(!saved.contains(&1), "the failed page must not be committed");
+    assert!(item.finished_pages < item.pages);
+    for index in saved {
+        assert_eq!(
+            std::fs::read(den.find_page(index).unwrap()).unwrap(),
+            format!("page {index}").as_bytes()
+        );
+    }
     assert!(item.error.unwrap().contains("mock failure"));
 }
 
@@ -503,11 +1040,17 @@ async fn worker_pauses_on_509_and_surfaces_the_error() {
     })
     .await;
     let item = manager.get(7).unwrap();
+    let den = GalleryDen::at(item.dir_path(&manager.root()));
+    assert!(den.find_page(0).is_none(), "509 image must not be saved");
+    assert_eq!(
+        item.finished_pages,
+        den.available_pages(item.pages).len() as i32
+    );
+    assert!(item.finished_pages < item.pages);
     assert!(
         item.error.unwrap().contains("509"),
         "509 must surface as the error"
     );
-    assert_eq!(item.finished_pages, 0);
 }
 
 #[tokio::test]

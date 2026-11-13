@@ -87,6 +87,8 @@ async fn downloads_all_pages_in_order() {
         0,
         &mut info,
         Arc::new(AtomicBool::new(false)),
+        PageConcurrency::new(1),
+        &Mutex::new(()),
         &|n| progress.lock().unwrap().push(n),
     )
     .await
@@ -122,6 +124,8 @@ async fn downloads_all_pages_in_order() {
         den.count_pages(),
         &mut info2,
         Arc::new(AtomicBool::new(false)),
+        PageConcurrency::new(1),
+        &Mutex::new(()),
         &|_| {},
     )
     .await
@@ -148,6 +152,8 @@ async fn failure_propagates_and_stops_the_run() {
         0,
         &mut info,
         Arc::new(AtomicBool::new(false)),
+        PageConcurrency::new(1),
+        &Mutex::new(()),
         &|_| {},
     )
     .await;
@@ -180,9 +186,19 @@ async fn cancel_aborts_between_pages() {
         });
     }
 
-    let result = run_gallery(source, &den, 7, "tok", 50, 0, &mut info, cancel, &|n| {
-        seen.store(n, Ordering::Relaxed)
-    })
+    let result = run_gallery(
+        source,
+        &den,
+        7,
+        "tok",
+        50,
+        0,
+        &mut info,
+        cancel,
+        PageConcurrency::new(1),
+        &Mutex::new(()),
+        &|n| seen.store(n, Ordering::Relaxed),
+    )
     .await;
     assert!(matches!(result, Err(EhError::Cancelled)));
     assert!(seen.load(Ordering::Relaxed) < 50);

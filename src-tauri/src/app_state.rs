@@ -5,18 +5,12 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
-use tokio::sync::oneshot;
-
 use crate::core::error::EhError;
 use crate::core::{built_in_hosts, ClientConfig, EhClient, InMemoryCookieStore, Site};
 use crate::db::Db;
 use crate::download::DownloadManager;
 use crate::image_cache::ImageCache;
 use crate::tags::TagDb;
-
-/// Result of a webview sign-in attempt, delivered to the awaiting
-/// `sign_in_with_webview` command.
-pub type SignInOutcome = Result<(), EhError>;
 
 /// Everything the commands need, built once in `setup()`.
 pub struct AppState {
@@ -39,8 +33,8 @@ pub struct AppState {
     /// Downloads engine: queue, worker pool and per-gallery storage
     /// (initialized with a startup resume scan, workers spawned in `setup`).
     pub downloads: DownloadManager,
-    /// One-shot channel slot for the in-flight webview sign-in, if any.
-    pub signin_tx: Mutex<Option<oneshot::Sender<SignInOutcome>>>,
+    /// Covers native sign-in window creation, validation and cleanup.
+    pub signin_lock: tokio::sync::Mutex<()>,
     /// Last live session validation `(valid, when)`; `check_sign_in` reuses it
     /// for [`SESSION_CHECK_TTL`] instead of hitting `favorites.php` on every
     /// UI poll. Invalidated by sign-in/sign-out.
@@ -158,8 +152,10 @@ impl NetworkConfig {
             "http" if !self.proxy_host.is_empty() => {
                 Some(format!("http://{}:{}", self.proxy_host, self.proxy_port))
             }
+            // Resolve destination names at the SOCKS proxy. Resolving them
+            // locally first can send stale hosts entries or poisoned DNS IPs.
             "socks5" if !self.proxy_host.is_empty() => {
-                Some(format!("socks5://{}:{}", self.proxy_host, self.proxy_port))
+                Some(format!("socks5h://{}:{}", self.proxy_host, self.proxy_port))
             }
             _ => None,
         };
@@ -219,7 +215,7 @@ mod tests {
         let client_config = loaded.to_client_config().unwrap();
         assert_eq!(
             client_config.proxy.as_deref(),
-            Some("socks5://127.0.0.1:7890")
+            Some("socks5h://127.0.0.1:7890")
         );
         assert!(client_config.doh_enabled);
         assert_eq!(

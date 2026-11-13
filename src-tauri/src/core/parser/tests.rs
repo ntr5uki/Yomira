@@ -268,6 +268,26 @@ fn preview_set_small_layout() {
 }
 
 #[test]
+fn preview_set_parses_zero_and_vertical_offsets_in_current_and_legacy_layouts() {
+    let modern = r#"
+        <div class="gt100">
+          <a href="https://example.invalid/s/aaaaaaaaaa/123-1"><div title="Page 1: 100x100" style="width:100px;height:100px;background:url(https://example.invalid/sprite.png) 0px 0px"></div></a>
+          <a href="https://example.invalid/s/bbbbbbbbbb/123-2"><div title="Page 2: 80x120" style="width:80px;height:120px;background:url(https://example.invalid/sprite.png) -100px 0px"></div></a>
+          <a href="https://example.invalid/s/cccccccccc/123-3"><div title="Page 3: 120x100" style="width:120px;height:100px;background:url(https://example.invalid/sprite.png) 0px -120px"></div></a>
+        </div>"#;
+    let set = parse_preview_set(modern, 0);
+    let offsets: Vec<_> = set.rows.iter().map(|p| (p.xoffset, p.yoffset)).collect();
+    assert_eq!(offsets, [(0, 0), (100, 0), (0, 120)]);
+
+    let legacy = r#"
+        <div class="gdtm"><div style="width:100px;height:100px;background:url(https://example.invalid/sprite.png) 0px 0px"><a href="https://example.invalid/s/aaaaaaaaaa/123-1"><img alt="1"></a></div></div>
+        <div class="gdtm"><div style="width:80px;height:120px;background:url(https://example.invalid/sprite.png) -100px -20px"><a href="https://example.invalid/s/bbbbbbbbbb/123-2"><img alt="2"></a></div></div>"#;
+    let set = parse_preview_set(legacy, 0);
+    let offsets: Vec<_> = set.rows.iter().map(|p| (p.xoffset, p.yoffset)).collect();
+    assert_eq!(offsets, [(0, 0), (100, 20)]);
+}
+
+#[test]
 fn preview_set_large_layout() {
     let set = parse_preview_set(&fixture("gallery_previews_large.html"), 3);
     assert_eq!(set.pages, 3);

@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::models::{category, Comment, GalleryDetail, GalleryInfo, PreviewSet};
+use crate::core::models::{category, Comment, GalleryDetail, GalleryInfo, PreviewItem, PreviewSet};
 
 /// `types.ts` `GalleryInfo`.
 #[derive(Debug, Clone, Serialize)]
@@ -93,6 +93,21 @@ pub struct PreviewPageDto {
     pub thumb: String,
     pub width: i32,
     pub height: i32,
+    pub x_offset: i32,
+    pub y_offset: i32,
+}
+
+impl From<&PreviewItem> for PreviewPageDto {
+    fn from(row: &PreviewItem) -> Self {
+        Self {
+            index: row.position,
+            thumb: row.url.clone(),
+            width: row.xres,
+            height: row.yres,
+            x_offset: row.xoffset,
+            y_offset: row.yoffset,
+        }
+    }
 }
 
 /// `types.ts` `PreviewSet`.
@@ -102,6 +117,15 @@ pub struct PreviewSetDto {
     pub gid: u64,
     pub previews: Vec<PreviewPageDto>,
     pub total: i32,
+}
+
+/// The same row mapping is used for the initial detail and later pages.
+pub fn preview_set_dto(gid: u64, total: i32, set: &PreviewSet) -> PreviewSetDto {
+    PreviewSetDto {
+        gid,
+        previews: set.rows.iter().map(PreviewPageDto::from).collect(),
+        total,
+    }
 }
 
 /// `types.ts` `GalleryDetail`.
@@ -148,14 +172,7 @@ pub fn gallery_detail_dto(detail: &GalleryDetail) -> GalleryDetailDto {
     let previews: Vec<PreviewPageDto> = detail
         .preview_sets
         .iter()
-        .flat_map(|set: &PreviewSet| {
-            set.rows.iter().map(|row| PreviewPageDto {
-                index: row.position,
-                thumb: row.url.clone(),
-                width: row.xres,
-                height: row.yres,
-            })
-        })
+        .flat_map(|set: &PreviewSet| set.rows.iter().map(PreviewPageDto::from))
         .collect();
 
     GalleryDetailDto {
@@ -294,4 +311,71 @@ pub struct PageDataDto {
     pub url: String,
     pub width: i32,
     pub height: i32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::parser::{parse_gallery_detail, parse_preview_set};
+    use serde_json::json;
+
+    #[test]
+    fn preview_geometry_survives_initial_detail_and_later_page_serialization() {
+        let html = include_str!("../../fixtures/gallery_detail.html").replace(
+            "3344def-456-100-125-jpg.jpg)",
+            "3344def-456-100-125-jpg.jpg) -100px -25px",
+        );
+        let detail = parse_gallery_detail(&html).expect("synthetic detail fixture");
+        let initial = serde_json::to_value(gallery_detail_dto(&detail)).unwrap();
+        let first = &initial["previewSet"]["previews"][0];
+        let second = &initial["previewSet"]["previews"][1];
+        assert_eq!(
+            (
+                first["index"].clone(),
+                first["width"].clone(),
+                first["height"].clone()
+            ),
+            (json!(0), json!(100), json!(125))
+        );
+        assert_eq!(
+            (first["xOffset"].clone(), first["yOffset"].clone()),
+            (json!(0), json!(0))
+        );
+        assert_eq!(
+            (second["xOffset"].clone(), second["yOffset"].clone()),
+            (json!(100), json!(25))
+        );
+
+        let page = include_str!("../../fixtures/gallery_previews_small.html")
+            .replace("Page 1:", "Page 21:")
+            .replace("Page 2:", "Page 22:")
+            .replace("-200px 0", "-200px -34px");
+        let set = parse_preview_set(&page, 1);
+        let later = serde_json::to_value(preview_set_dto(618395, 2, &set)).unwrap();
+        assert_eq!(later["gid"], 618395);
+        assert_eq!(later["total"], 2);
+        assert_eq!(later["previews"][0]["index"], 20);
+        assert_eq!(later["previews"][0]["xOffset"], 100);
+        assert_eq!(later["previews"][1]["index"], 21);
+        assert_eq!(later["previews"][1]["xOffset"], 200);
+        assert_eq!(later["previews"][1]["yOffset"], 34);
+    }
+
+    #[test]
+    fn standalone_large_previews_retain_the_zero_geometry_sentinel() {
+        let set = parse_preview_set(
+            include_str!("../../fixtures/gallery_previews_large.html"),
+            3,
+        );
+        let dto = serde_json::to_value(preview_set_dto(618395, 4, &set)).unwrap();
+        let image = &dto["previews"][0];
+        assert_eq!(
+            (image["width"].clone(), image["height"].clone()),
+            (json!(0), json!(0))
+        );
+        assert_eq!(
+            (image["xOffset"].clone(), image["yOffset"].clone()),
+            (json!(0), json!(0))
+        );
+    }
 }

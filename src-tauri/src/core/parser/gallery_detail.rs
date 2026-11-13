@@ -67,10 +67,13 @@ static PATTERN_PREVIEW_ANCHOR: LazyLock<Regex> = LazyLock::new(|| {
 static PATTERN_TAG_WIDTH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"width:(\d+)").unwrap());
 static PATTERN_TAG_HEIGHT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"height:(\d+)").unwrap());
 static PATTERN_TAG_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((.+?)\)").unwrap());
-static PATTERN_TAG_X_OFFSET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-(\d+)px").unwrap());
+// Position follows the image URL; reading the first negative number anywhere
+// mistakes a zero-x, negative-y position for a horizontal offset.
+static PATTERN_TAG_POSITION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\)\s*(-?\d+)(?:px)?(?:\s+(-?\d+)(?:px)?)?").unwrap());
 static PATTERN_NORMAL_PREVIEW_LEGACY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"<div class="gdtm"[^<>]*><div[^<>]*width:(\d+)[^<>]*height:(\d+)[^<>]*\((.+?)\)[^<>]*-(\d+)px[^<>]*><a[^<>]*href="(.+?)"[^<>]*><img alt="([\d,]+)""#,
+        r#"<div class="gdtm"[^<>]*><div[^<>]*width:(\d+)[^<>]*height:(\d+)[^<>]*\((.+?)\)[^<>]*><a[^<>]*href="(.+?)"[^<>]*><img alt="([\d,]+)""#,
     )
     .unwrap()
 });
@@ -523,6 +526,19 @@ pub fn parse_preview_set(body: &str, preview_page: i32) -> PreviewSet {
     }
 }
 
+/// Extract the nonnegative crop origin from CSS's nonpositive image position.
+fn preview_offsets(tag: &str) -> (i32, i32) {
+    let Some(caps) = PATTERN_TAG_POSITION.captures(tag) else {
+        return (0, 0);
+    };
+    let offset = |index| {
+        caps.get(index)
+            .map(|m| parse_int(m.as_str(), 0).saturating_neg().max(0))
+            .unwrap_or(0)
+    };
+    (offset(1), offset(2))
+}
+
 /// Port of `parseNormalPreviewSet` — the four original "new layout" patterns
 /// collapsed into one order-agnostic pass (see the note on
 /// [`PATTERN_PREVIEW_ANCHOR`]), then the legacy `gdtm` pattern when nothing
@@ -552,28 +568,40 @@ fn parse_normal_preview_set(body: &str, preview_page: i32) -> PreviewSet {
             .captures(tag)
             .map(|m| m[1].trim().to_string())
             .unwrap_or_default();
-        let x_offset = PATTERN_TAG_X_OFFSET
-            .captures(tag)
-            .map(|m| parse_int(&m[1], 0))
-            .unwrap_or(0);
+        let (x_offset, y_offset) = preview_offsets(tag);
         let page_url = caps.get(1).map(|m| m.as_str().trim()).unwrap_or_default();
-        set.push_preview(position, &image_url, page_url, width, height, x_offset);
+        set.push_preview(
+            position,
+            &image_url,
+            page_url,
+            width,
+            height,
+            (x_offset, y_offset),
+        );
     }
     if set.is_empty() {
         for caps in PATTERN_NORMAL_PREVIEW_LEGACY.captures_iter(body) {
-            let position = parse_int(caps.get(6).map(|m| m.as_str()).unwrap_or("0"), 0) - 1;
+            let position = parse_int(caps.get(5).map(|m| m.as_str()).unwrap_or("0"), 0) - 1;
             if position < 0 {
                 continue;
             }
             let image_url = caps.get(3).map(|m| m.as_str().trim()).unwrap_or_default();
-            let x_offset = parse_int(caps.get(4).map(|m| m.as_str()).unwrap_or("0"), 0);
+            let (x_offset, y_offset) =
+                preview_offsets(caps.get(0).map(|m| m.as_str()).unwrap_or_default());
             let width = parse_int(caps.get(1).map(|m| m.as_str()).unwrap_or("0"), 0);
             let height = parse_int(caps.get(2).map(|m| m.as_str()).unwrap_or("0"), 0);
             if width <= 0 || height <= 0 {
                 continue;
             }
-            let page_url = caps.get(5).map(|m| m.as_str().trim()).unwrap_or_default();
-            set.push_preview(position, image_url, page_url, width, height, x_offset);
+            let page_url = caps.get(4).map(|m| m.as_str().trim()).unwrap_or_default();
+            set.push_preview(
+                position,
+                image_url,
+                page_url,
+                width,
+                height,
+                (x_offset, y_offset),
+            );
         }
     }
     set
@@ -598,7 +626,7 @@ fn parse_large_preview_set(body: &str, preview_page: i32) -> PreviewSet {
             .map(|m| m[1].trim().to_string())
             .unwrap_or_default();
         let page_url = caps.get(1).map(|m| m.as_str().trim()).unwrap_or_default();
-        set.push_preview(position, &image_url, page_url, 0, 0, 0);
+        set.push_preview(position, &image_url, page_url, 0, 0, (0, 0));
     }
     if set.is_empty() {
         for caps in PATTERN_LARGE_PREVIEW_LEGACY.captures_iter(body) {
@@ -608,7 +636,7 @@ fn parse_large_preview_set(body: &str, preview_page: i32) -> PreviewSet {
             }
             let image_url = caps.get(3).map(|m| m.as_str().trim()).unwrap_or_default();
             let page_url = caps.get(1).map(|m| m.as_str().trim()).unwrap_or_default();
-            set.push_preview(position, image_url, page_url, 0, 0, 0);
+            set.push_preview(position, image_url, page_url, 0, 0, (0, 0));
         }
     }
     set
@@ -616,9 +644,8 @@ fn parse_large_preview_set(body: &str, preview_page: i32) -> PreviewSet {
 
 impl PreviewSet {
     /// Build a [`PreviewItem`], deriving gid/ptoken from the page URL
-    /// (`.../s/{ptoken}/{gid}-{page}`), and append it — port of
-    /// `NormalPreviewSet.addItem` / `LargePreviewSet.addItem`. `yoffset` is
-    /// always 0 in the original parsers and is kept at 0 here.
+    /// (`.../s/{ptoken}/{gid}-{page}`), and append it. Large previews use
+    /// zero geometry, whereas normal previews carry a crop origin and size.
     fn push_preview(
         &mut self,
         position: i32,
@@ -626,7 +653,7 @@ impl PreviewSet {
         page_url: &str,
         xres: i32,
         yres: i32,
-        xoffset: i32,
+        offset: (i32, i32),
     ) {
         let (gid, token) = parse_page_url(page_url).unwrap_or((0, String::new()));
         self.rows.push(PreviewItem {
@@ -636,8 +663,8 @@ impl PreviewSet {
             token,
             xres,
             yres,
-            xoffset,
-            yoffset: 0,
+            xoffset: offset.0,
+            yoffset: offset.1,
         });
     }
 }

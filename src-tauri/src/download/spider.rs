@@ -5,24 +5,25 @@
 //! Per page `n` (0-based): resolve the page token through the `gtoken` API,
 //! fetch the `s/{ptoken}/{gid}-{n}` page, parse the image URL / showkey,
 //! follow a H@H JS redirect once when no `<img>` is present, then download
-//! the image bytes. Pages are processed strictly in order (like
-//! SpiderQueen); the *page resolution* of page n+1 runs concurrently with
-//! the image download of page n (limited lookahead, like the original's
-//! request-ahead).
+//! the image bytes. A bounded pool resolves and transfers multiple pages;
+//! completed images are committed by page index, even when they finish out of
+//! order. All galleries share the reader-preload-derived page budget.
 //!
 //! Network access is isolated behind [`PageSource`] so the whole pipeline
 //! is unit-testable without a network (the mock lives in `manager::tests`).
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::core::client::url as eh_url;
 use crate::core::error::EhError;
 use crate::core::parser;
 use crate::core::EhClient;
 
+use super::concurrency::PageConcurrency;
 use super::den::{GalleryDen, SpiderInfo};
 
 /// One resolved page: the image URL plus everything needed to fetch it.
@@ -48,8 +49,7 @@ pub struct FetchedImage {
 /// [`EhPageSource`] in production and by a mock in tests.
 pub trait PageSource: Send + Sync {
     /// Resolve page `index` to its image URL (gtoken API → gallery page →
-    /// redirect follow). Runs ahead of the image download (limited
-    /// lookahead), exactly like SpiderQueen's REQUEST stage.
+    /// redirect follow). HTML/API requests retain the client's rate limit.
     fn resolve_page<'a>(
         &'a self,
         gid: u64,
@@ -164,16 +164,12 @@ pub fn extension_from_content_type(content_type: &str) -> String {
 
 /// Download pages `start..pages` of gallery `gid` into `den`.
 ///
-/// * Pages are written strictly in order; page n+1's image download starts
-///   only after page n was fully written (SpiderQueen's in-order guarantee).
-/// * The *resolution* of page n+1 (token + gallery page fetch) overlaps with
-///   the image download of page n — the "limited lookahead", mirroring
-///   SpiderQueen running its REQUEST stage ahead of DOWNLOADING.
-/// * Progress (`on_progress`) fires with the number of finished pages after
-///   each successful page; the `.ehviewer` file is rewritten each time so an
-///   interrupted gallery resumes from durable state.
-/// * `cancel` is checked between pages; when set, the run aborts with
-///   [`EhError::Cancelled`] (the manager maps this to `Paused`).
+/// Page tasks hold a shared permit from resolution through disk commit, bounding
+/// both network work and completed images waiting in memory. Only this parent
+/// writes files; dropping it aborts every task, so no child can write after a
+/// pause or removal. File numbers follow page indices, not completion order.
+/// Metadata always records the first missing page, and progress counts actual
+/// completed files, allowing an interrupted run to resume across holes.
 ///
 /// The argument list is the per-gallery SpiderQueen input set; grouping it
 /// into a struct would only shuffle the same state around.
@@ -187,57 +183,80 @@ pub async fn run_gallery(
     start: i32,
     spider_info: &mut SpiderInfo,
     cancel: Arc<AtomicBool>,
+    concurrency: Arc<PageConcurrency>,
+    files: &Mutex<()>,
     on_progress: &(dyn Fn(i32) + Send + Sync),
 ) -> Result<(), EhError> {
-    let resolve = |index: i32| {
-        let source = source.clone();
-        let gtoken = gtoken.to_string();
-        tokio::spawn(async move { source.resolve_page(gid, &gtoken, index).await })
-    };
-
-    let saved = den.available_pages(pages);
-    let missing: Vec<i32> = (start..pages)
-        .filter(|index| saved.binary_search(index).is_err())
-        .collect();
-    let Some(&first) = missing.first() else {
-        return Ok(());
-    };
-    if cancel.load(Ordering::Relaxed) {
-        return Err(EhError::Cancelled);
+    let mut saved: BTreeSet<i32> = den.available_pages(pages).into_iter().collect();
+    let mut missing = (start..pages)
+        .filter(|index| !saved.contains(index))
+        .collect::<Vec<_>>()
+        .into_iter();
+    let mut first_missing = 0;
+    while first_missing < pages && saved.contains(&first_missing) {
+        first_missing += 1;
     }
-    // Resolve only absent pages, preserving the one-page lookahead.
-    let mut resolved = source.resolve_page(gid, gtoken, first).await?;
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut limit = concurrency.subscribe();
+    let mut exhausted = false;
 
-    for (offset, &index) in missing.iter().enumerate() {
+    loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(EhError::Cancelled);
         }
-        let lookahead = missing.get(offset + 1).map(|&next| resolve(next));
-
-        let image = source
-            .fetch_image(&resolved.image_url, &resolved.referer)
-            .await?;
-        den.write_page(index, &image.extension, &image.bytes)?;
-        if let Some(ptoken) = resolved.ptoken {
-            spider_info.ptoken_map.insert(index, ptoken);
+        let width = *limit.borrow_and_update();
+        while tasks.len() < width && !exhausted {
+            let Some(index) = missing.next() else {
+                exhausted = true;
+                break;
+            };
+            let source = source.clone();
+            let gtoken = gtoken.to_string();
+            let concurrency = concurrency.clone();
+            tasks.spawn(async move {
+                let permit = concurrency.acquire().await;
+                let resolved = source.resolve_page(gid, &gtoken, index).await?;
+                let image = source
+                    .fetch_image(&resolved.image_url, &resolved.referer)
+                    .await?;
+                Ok::<_, EhError>((index, resolved.ptoken, image, permit))
+            });
         }
-        spider_info.start_page = missing.get(offset + 1).copied().unwrap_or(pages);
-        spider_info.pages = pages;
-        // Best effort, like the original: pages already on disk are the real
-        // resume source; a metadata write failure must not fail the gallery.
-        let _ = spider_info.write_to_dir(den.path());
-        on_progress((saved.len() + offset + 1) as i32);
-
-        resolved = match lookahead {
-            Some(handle) => handle
-                .await
-                .map_err(|e| EhError::Db(format!("page resolution task failed: {e}")))??,
-            None => return Ok(()),
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let result = tokio::select! {
+            result = tasks.join_next() => result.expect("page tasks are not empty"),
+            _ = limit.changed() => continue,
         };
+        let (index, ptoken, image, _permit) =
+            result.map_err(|e| EhError::Db(format!("page task failed: {e}")))??;
+        {
+            let _files = files.lock().unwrap_or_else(|e| e.into_inner());
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EhError::Cancelled);
+            }
+            den.write_page(index, &image.extension, &image.bytes)?;
+            saved.insert(index);
+            if let Some(ptoken) = ptoken {
+                spider_info.ptoken_map.insert(index, ptoken);
+            }
+            while first_missing < pages && saved.contains(&first_missing) {
+                first_missing += 1;
+            }
+            spider_info.start_page = first_missing;
+            spider_info.pages = pages;
+            // Page files remain the authoritative resume source.
+            let _ = spider_info.write_to_dir(den.path());
+        }
+        on_progress(saved.len() as i32);
     }
-    Ok(())
 }
 
 #[cfg(test)]
 #[path = "spider_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "parallel_tests.rs"]
+mod parallel_tests;

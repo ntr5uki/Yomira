@@ -43,8 +43,11 @@ export function PreviewPager({
             <CachedImage
               url={p.thumb}
               alt={t("detail.pageAlt", { n: p.index + 1 })}
-              style={{ aspectRatio: `${p.width}/${p.height}` }}
-              className="w-full object-cover"
+              crop={p.width > 0 && p.height > 0
+                ? { width: p.width, height: p.height, xOffset: p.xOffset, yOffset: p.yOffset }
+                : undefined}
+              placeholderAspectRatio="3 / 4"
+              className="w-full"
             />
           </Link>
         ))}

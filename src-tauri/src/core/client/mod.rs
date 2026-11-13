@@ -60,7 +60,7 @@ const KOKOMADE_URL: &str = "https://exhentai.org/img/kokomade.jpg";
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     pub site: Site,
-    /// `http://host:port`, `https://...` or `socks5://host:port`.
+    /// `http://host:port`, `https://...`, `socks5://...` or `socks5h://...`.
     pub proxy: Option<String>,
     pub doh_enabled: bool,
     pub connect_timeout: Duration,

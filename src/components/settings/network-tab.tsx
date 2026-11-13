@@ -33,6 +33,12 @@ export function NetworkTab() {
       for (const key of ["page", "gallery-list", "gallery-detail"]) {
         void queryClient.invalidateQueries({ queryKey: [key] });
       }
+      // A previously failed image stays mounted in its error state until it
+      // is refetched. Retry only failures; successful cache mappings remain valid.
+      void queryClient.invalidateQueries({
+        queryKey: ["image-url"],
+        predicate: (query) => query.state.status === "error",
+      });
       if (applied) {
         toast.success(t("settings.network.applied"), t("settings.network.appliedDesc"));
       } else {
@@ -85,7 +91,7 @@ export function NetworkTab() {
           <option value="ex">{t("settings.network.exhentai")}</option>
         </Select>
       </Row>
-      <Row label={t("settings.network.proxyType")}>
+      <Row label={t("settings.network.proxyType")} hint={draft.proxyType === "socks5" ? t("settings.network.socksDnsHint") : undefined}>
         <Select
           aria-label={t("settings.network.proxyType")}
           value={draft.proxyType}

@@ -16,6 +16,8 @@ mod db;
 pub mod download;
 mod http_images;
 mod image_cache;
+#[cfg(test)]
+mod proxy_image_tests;
 pub mod tags;
 
 use std::sync::{Arc, Mutex, RwLock};
@@ -101,7 +103,7 @@ fn build_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         cookies_path,
         tag_db,
         downloads,
-        signin_tx: Mutex::new(None),
+        signin_lock: tokio::sync::Mutex::new(()),
         session_check: Mutex::new(None),
     })
 }
@@ -136,6 +138,7 @@ pub fn run() {
             // Downloads engine: announce state changes to the webview and
             // start the worker pool (tauri runtime, never tokio::spawn here).
             state.downloads.attach_app(app.handle().clone());
+            state.downloads.bind_reader_settings(app.handle())?;
             state.downloads.run_workers();
             app.manage(state);
             Ok(())

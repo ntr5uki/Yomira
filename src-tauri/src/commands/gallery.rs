@@ -8,9 +8,9 @@ use tauri::State;
 
 use crate::app_state::AppState;
 use crate::commands::dto::{
-    comment_dto, favorite_item_dto, gallery_detail_dto, gallery_info_dto, CommentDto,
-    FavoriteItemDto, GalleryDetailDto, GalleryListResponseDto, ListPage, ListParamsDto,
-    PageDataDto, PreviewPageDto, PreviewSetDto,
+    comment_dto, favorite_item_dto, gallery_detail_dto, gallery_info_dto, preview_set_dto,
+    CommentDto, FavoriteItemDto, GalleryDetailDto, GalleryListResponseDto, ListPage, ListParamsDto,
+    PageDataDto, PreviewSetDto,
 };
 use crate::core::error::EhError;
 use crate::core::models::{category, AdvancedSearch, GalleryInfo, ListMode, ListUrlBuilder};
@@ -295,20 +295,7 @@ pub async fn get_preview_set(
     // fetch the detail first (same two-step the original reader performs).
     let detail = state.client.get_gallery_detail(gid, &token).await?;
     let set = state.client.get_preview_set(gid, &token, index).await?;
-    Ok(PreviewSetDto {
-        gid,
-        previews: set
-            .rows
-            .iter()
-            .map(|row| PreviewPageDto {
-                index: row.position,
-                thumb: row.url.clone(),
-                width: row.xres,
-                height: row.yres,
-            })
-            .collect(),
-        total: detail.preview_pages,
-    })
+    Ok(preview_set_dto(gid, detail.preview_pages, &set))
 }
 
 #[tauri::command]

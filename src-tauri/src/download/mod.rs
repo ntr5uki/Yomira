@@ -11,7 +11,7 @@
 //! * [`manager::DownloadManager`] — the queue (persisted in the existing
 //!   `downloads` / `download_labels` tables) plus a small fixed pool of tokio
 //!   worker tasks. Each active gallery is processed by exactly one worker,
-//!   sequentially, in page order; queue position defines global priority.
+//!   with concurrent pages sharing a global reader-preload-derived budget.
 //! * [`spider::run_gallery`] — the per-gallery page pipeline (port of
 //!   `SpiderQueen`'s download mode): resolve the page token, fetch the
 //!   gallery page, follow H@H redirects, download the image bytes and hand
@@ -26,6 +26,7 @@
 //! [`manager::CHANGED_EVENT`] (`download://changed`); the frontend is
 //! expected to refetch `list_downloads` on every emit.
 
+pub mod concurrency;
 pub mod den;
 pub mod manager;
 pub mod offline;

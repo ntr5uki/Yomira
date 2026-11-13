@@ -7,8 +7,8 @@
 //! * A fixed pool of worker tasks ([`WORKER_COUNT`], port of the original's
 //!   `mDownloadThread` pool default of 3) claims the *first* queued gallery
 //!   and runs it through [`spider::run_gallery`]; one gallery is processed by
-//!   exactly one worker, pages in order, so at most `WORKER_COUNT` galleries
-//!   download concurrently and queue position defines global priority.
+//!   exactly one worker, with bounded concurrent pages. At most
+//!   `WORKER_COUNT` galleries download concurrently; all share one page budget.
 //! * Every state change is announced on the Tauri event
 //!   [`CHANGED_EVENT`] (`download://changed`) so the frontend refetches.
 //!
@@ -47,6 +47,7 @@ use tokio::sync::Notify;
 
 use crate::core::error::EhError;
 
+use super::concurrency::{PageConcurrency, DEFAULT_PAGE_CONCURRENCY};
 use super::den::{suitable_dirname, GalleryDen, SpiderInfo, SPIDER_INFO_FILENAME};
 use super::spider::{self, PageSource};
 use super::store::{DownloadRow, DownloadStore};
@@ -197,6 +198,23 @@ pub struct GalleryDownloadInfo {
     pub preview_ptokens: Vec<(i32, String)>,
 }
 
+/// One worker's cancellation and storage access, kept until it has exited.
+struct ActiveDownload {
+    cancel: Arc<AtomicBool>,
+    cancelled: Arc<Notify>,
+    files: Arc<Mutex<()>>,
+    /// False after the original queue entry has been removed, even if the
+    /// same gid has since been added again.
+    current_item: bool,
+}
+
+impl ActiveDownload {
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancelled.notify_one();
+    }
+}
+
 struct Inner {
     store: DownloadStore,
     root: RwLock<PathBuf>,
@@ -204,9 +222,10 @@ struct Inner {
     items: Mutex<Vec<DownloadItem>>,
     /// Wakes worker tasks when new work is claimable.
     notify: Notify,
-    /// Cancel flags for in-flight galleries (gid → flag).
-    cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    /// Active workers by gid. When both are needed, lock items before cancels.
+    cancels: Mutex<HashMap<u64, ActiveDownload>>,
     source: Arc<dyn PageSource>,
+    concurrency: Arc<PageConcurrency>,
     /// Set at startup so state changes can reach the webview.
     app: RwLock<Option<tauri::AppHandle>>,
 }
@@ -295,6 +314,7 @@ impl DownloadManager {
                 notify: Notify::new(),
                 cancels: Mutex::new(HashMap::new()),
                 source,
+                concurrency: PageConcurrency::new(DEFAULT_PAGE_CONCURRENCY),
                 app: RwLock::new(None),
             }),
         })
@@ -305,6 +325,14 @@ impl DownloadManager {
         if let Ok(mut slot) = self.inner.app.write() {
             *slot = Some(app);
         }
+    }
+
+    /// Bind the existing settings store before starting gallery workers.
+    pub fn bind_reader_settings(
+        &self,
+        app: &tauri::AppHandle,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.inner.concurrency.bind_reader_settings(app)
     }
 
     /// Spawn the fixed worker pool on Tauri's runtime (never `tokio::spawn`
@@ -447,21 +475,32 @@ impl DownloadManager {
 
     /// Remove a download from the queue; optionally delete its folder.
     pub fn remove(&self, gid: u64, delete_files: bool) -> Result<(), EhError> {
-        if let Some(cancel) = self.cancels_lock().get(&gid) {
-            cancel.store(true, Ordering::Relaxed);
-        }
         let mut items = self.items_lock();
         let Some(pos) = items.iter().position(|i| i.gid == gid) else {
             return Ok(()); // unknown gid is a no-op
         };
+        let files = {
+            let mut cancels = self.cancels_lock();
+            cancels.get_mut(&gid).map(|active| {
+                active.cancel();
+                active.current_item = false;
+                active.files.clone()
+            })
+        };
+        // Wait only for an in-progress disk write, never for a network request.
+        // Keeping items locked also prevents a re-enqueue from recreating the
+        // directory until the old worker has been excluded from future writes.
+        let _files = files
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
         let item = items.remove(pos);
         self.inner.store.delete(gid as i64)?;
-        drop(items);
         if delete_files {
             let den = GalleryDen::at(item.dir_path(&self.root()));
             den.remove_dir()
                 .map_err(|e| EhError::Eh(format!("cannot delete download dir: {e}")))?;
         }
+        drop(items);
         self.emit_changed();
         Ok(())
     }
@@ -488,8 +527,8 @@ impl DownloadManager {
         Ok(())
     }
 
-    /// Pause a download: `Queued` → `Paused` immediately; `Downloading` gets
-    /// its cancel flag set and turns `Paused` between pages.
+    /// Pause a queued or active download immediately and cancel any
+    /// in-flight async request before the worker commits another page.
     pub fn pause(&self, gid: u64) -> Result<(), EhError> {
         let mut items = self.items_lock();
         let Some(item) = items.iter_mut().find(|i| i.gid == gid) else {
@@ -504,8 +543,8 @@ impl DownloadManager {
             }
             DownloadState::Downloading => {
                 item.state = DownloadState::Paused;
-                if let Some(cancel) = self.cancels_lock().get(&gid) {
-                    cancel.store(true, Ordering::Relaxed);
+                if let Some(active) = self.cancels_lock().get(&gid) {
+                    active.cancel();
                 }
                 self.inner
                     .store
@@ -581,7 +620,7 @@ impl DownloadManager {
         self.inner.items.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn cancels_lock(&self) -> MutexGuard<'_, HashMap<u64, Arc<AtomicBool>>> {
+    fn cancels_lock(&self) -> MutexGuard<'_, HashMap<u64, ActiveDownload>> {
         self.inner.cancels.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -589,20 +628,30 @@ impl DownloadManager {
         self.inner.emit_changed();
     }
 
-    /// Claim the first queued gallery, marking it `Downloading`.
+    /// Claim the first queued gallery whose previous worker has exited.
     fn claim(&self) -> Option<(DownloadItem, Arc<AtomicBool>)> {
         let mut items = self.items_lock();
+        let mut cancels = self.cancels_lock();
         let idx = items
             .iter()
-            .position(|i| i.state == DownloadState::Queued)?;
+            .position(|i| i.state == DownloadState::Queued && !cancels.contains_key(&i.gid))?;
         items[idx].state = DownloadState::Downloading;
         let item = items[idx].clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.cancels_lock().insert(item.gid, cancel.clone());
+        cancels.insert(
+            item.gid,
+            ActiveDownload {
+                cancel: cancel.clone(),
+                cancelled: Arc::new(Notify::new()),
+                files: Arc::new(Mutex::new(())),
+                current_item: true,
+            },
+        );
         let _ = self
             .inner
             .store
             .update_state(item.gid as i64, DownloadState::Downloading.to_db());
+        drop(cancels);
         drop(items);
         self.emit_changed();
         Some((item, cancel))
@@ -610,24 +659,55 @@ impl DownloadManager {
 
     async fn worker_loop(&self) {
         loop {
-            // Pin the notification before claiming so an enqueue that lands
-            // between claim() and .await is not lost.
+            self.worker_step().await;
+        }
+    }
+
+    async fn worker_step(&self) {
+        let work = {
+            // Register before inspecting the queue. A merely constructed
+            // Notified future is not registered, so concurrent notify_one
+            // calls could otherwise collapse into a single stored permit.
             let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             match self.claim() {
-                Some((item, cancel)) => self.process(item, cancel).await,
+                Some(work) => Some(work),
                 None => {
                     notified.await;
+                    None
                 }
             }
+        };
+        if let Some((item, cancel)) = work {
+            self.process(item, cancel).await;
         }
     }
 
     /// Run one gallery to a terminal state and reconcile the queue.
     async fn process(&self, item: DownloadItem, cancel: Arc<AtomicBool>) {
         let gid = item.gid;
-        let result = self.download_item(&item, cancel.clone()).await;
-        self.cancels_lock().remove(&gid);
-
+        let (files, cancelled) = {
+            let cancels = self.cancels_lock();
+            match cancels.get(&gid) {
+                Some(active) if Arc::ptr_eq(&active.cancel, &cancel) => {
+                    (active.files.clone(), active.cancelled.clone())
+                }
+                _ => return,
+            }
+        };
+        let notified = cancelled.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let result = if cancel.load(Ordering::Relaxed) {
+            Err(EhError::Cancelled)
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut notified => Err(EhError::Cancelled),
+                result = self.download_item(&item, cancel.clone(), &files) => result,
+            }
+        };
         let (state, error) = match &result {
             Ok(()) => (DownloadState::Done, None),
             Err(EhError::Cancelled) => (DownloadState::Paused, None),
@@ -638,62 +718,98 @@ impl DownloadManager {
         };
 
         let mut items = self.items_lock();
-        let Some(slot) = items.iter_mut().find(|i| i.gid == gid) else {
-            return; // removed while downloading
+        let mut cancels = self.cancels_lock();
+        let Some(active) = cancels.get(&gid) else {
+            return;
         };
-        // A concurrent pause already moved it out of Downloading; keep that.
-        if slot.state != DownloadState::Downloading {
+        if !Arc::ptr_eq(&active.cancel, &cancel) {
             return;
         }
-        slot.state = state;
-        slot.error = error;
-        if state == DownloadState::Done {
-            slot.finished_pages = slot.pages;
+        let mut changed = false;
+        if active.current_item {
+            if let Some(slot) = items.iter_mut().find(|i| i.gid == gid) {
+                // A pause, resume, or removal after this run started takes
+                // precedence over its eventual result.
+                if slot.state == DownloadState::Downloading {
+                    slot.state = state;
+                    slot.error = error;
+                    if state == DownloadState::Done {
+                        slot.finished_pages = slot.pages;
+                    }
+                    let _ = self.inner.store.update_state(gid as i64, state.to_db());
+                    changed = true;
+                }
+            }
         }
+        cancels.remove(&gid);
+        drop(cancels);
         drop(items);
-        let _ = self.inner.store.update_state(gid as i64, state.to_db());
-        self.emit_changed();
+        // A resumed/re-added item may have been unclaimable when start or
+        // enqueue woke the other workers. Make it claimable now.
+        self.inner.notify.notify_one();
+        if changed {
+            self.emit_changed();
+        }
     }
 
     async fn download_item(
         &self,
         item: &DownloadItem,
         cancel: Arc<AtomicBool>,
+        files: &Mutex<()>,
     ) -> Result<(), EhError> {
-        let root = self.root();
-        let den = GalleryDen::open(&root, &item.dirname)
-            .map_err(|e| EhError::Eh(format!("cannot create download dir: {e}")))?;
-
-        let info_path = den.path().join(SPIDER_INFO_FILENAME);
-        let mut spider_info = SpiderInfo::read(&info_path)
-            .unwrap_or(None)
-            .filter(|info| info.gid == item.gid as i64)
-            .unwrap_or_else(|| {
-                SpiderInfo::new(item.gid as i64, item.token.clone(), item.pages, 0, 0)
-            });
-
-        // Resume from what is already on disk.
-        let available = den.available_pages(item.pages);
-        let start = (0..item.pages)
-            .find(|index| available.binary_search(index).is_err())
-            .unwrap_or(item.pages);
-        if item.pages > 0 && start >= item.pages {
-            let mut items = self.items_lock();
-            if let Some(it) = items.iter_mut().find(|i| i.gid == item.gid) {
-                it.finished_pages = item.pages;
+        let (den, mut spider_info, start) = {
+            let _files = files.lock().unwrap_or_else(|e| e.into_inner());
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EhError::Cancelled);
             }
+            let root = self.root();
+            let den = GalleryDen::open(&root, &item.dirname)
+                .map_err(|e| EhError::Eh(format!("cannot create download dir: {e}")))?;
+
+            let info_path = den.path().join(SPIDER_INFO_FILENAME);
+            let spider_info = SpiderInfo::read(&info_path)
+                .unwrap_or(None)
+                .filter(|info| info.gid == item.gid as i64)
+                .unwrap_or_else(|| {
+                    SpiderInfo::new(item.gid as i64, item.token.clone(), item.pages, 0, 0)
+                });
+
+            // Resume from what is already on disk.
+            let available = den.available_pages(item.pages);
+            let start = (0..item.pages)
+                .find(|index| available.binary_search(index).is_err())
+                .unwrap_or(item.pages);
+            (den, spider_info, start)
+        };
+        if item.pages > 0 && start >= item.pages {
             return Ok(());
         }
 
         let inner = self.inner.clone();
         let gid = item.gid;
+        let progress_cancel = cancel.clone();
         let on_progress = move |finished: i32| {
             let mut items = inner.items.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(it) = items.iter_mut().find(|i| i.gid == gid) {
-                it.finished_pages = finished;
-            }
+            let cancels = inner.cancels.lock().unwrap_or_else(|e| e.into_inner());
+            let is_current = cancels.get(&gid).is_some_and(|active| {
+                active.current_item && Arc::ptr_eq(&active.cancel, &progress_cancel)
+            });
+            let changed = if is_current {
+                if let Some(it) = items.iter_mut().find(|i| i.gid == gid) {
+                    it.finished_pages = finished;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            drop(cancels);
             drop(items);
-            inner.emit_changed();
+            if changed {
+                inner.emit_changed();
+            }
         };
 
         spider::run_gallery(
@@ -705,6 +821,8 @@ impl DownloadManager {
             start,
             &mut spider_info,
             cancel,
+            self.inner.concurrency.clone(),
+            files,
             &on_progress,
         )
         .await
