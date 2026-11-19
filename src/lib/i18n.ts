@@ -598,6 +598,7 @@ const zh: Record<TKey, string> = {
   "shortcuts.zoom": "缩放界面 / 阅读图片",
   "shortcuts.zoomReset": "重置缩放",
 
+  // toplist
   "toplist.yesterday": "昨日",
   "toplist.month": "过去一个月",
   "toplist.year": "过去一年",
