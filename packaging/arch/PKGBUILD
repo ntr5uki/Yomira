@@ -1,8 +1,7 @@
-# Local prebuilt package: source archive contains the already compiled fixes.
-# Keep the adjacent archive unchanged; its digest deliberately pins this build.
+# Arch package for the prebuilt binary distributed in the fork's GitHub release.
 pkgname=yomira-local-bin
 pkgver=1.2.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Yomira gallery browser, locally built with additional fixes'
 arch=('x86_64')
 url='https://github.com/Nya-Foundation/Yomira'
@@ -22,9 +21,9 @@ optdepends=('xdg-utils: open external links')
 provides=("yomira=${pkgver}" "yomira-bin=${pkgver}")
 conflicts=('yomira' 'yomira-bin')
 options=('!strip' '!debug')
-_source_dir='yomira-local-bin-1.2.0-local-fixes-20261119-upstream-1.2.0'
-source=("${_source_dir}.tar.zst")
-sha256sums=('f5bb3997a390a7bd93f9f5b07cf3267eb06f9164ea13038ab0fb51f378f9dc14')
+_source_dir="${pkgname}-${pkgver}-${pkgrel}-payload"
+source=("https://github.com/ntr5uki/Yomira/releases/download/arch-v${pkgver}-${pkgrel}/${_source_dir}.tar.zst")
+sha256sums=('5b4ae0fb8e803a5cd6e19e5c5cd134c636bdb304de777afb72378536b6f72e9c')
 
 package() {
   local source_root="$srcdir/$_source_dir"
