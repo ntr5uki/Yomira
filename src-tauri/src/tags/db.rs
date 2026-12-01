@@ -320,9 +320,18 @@ fn expand_namespace(query: &str) -> Option<&'static str> {
 }
 
 fn starts_with_ascii_case(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    !n.is_empty() && h.len() >= n.len() && h[..n.len()].eq_ignore_ascii_case(n)
+    if needle.is_empty() {
+        return false;
+    }
+    let Some(prefix) = haystack.as_bytes().get(..needle.len()) else {
+        return false;
+    };
+    // EH accepts underscores within multiword tags. Keep the database spelling
+    // for display and insertion, and compare the two separators during lookup.
+    prefix.iter().zip(needle.bytes()).all(|(&stored, typed)| {
+        stored.eq_ignore_ascii_case(&typed)
+            || matches!((stored, typed), (b' ', b'_') | (b'_', b' '))
+    })
 }
 
 #[cfg(test)]
@@ -426,6 +435,22 @@ mod tests {
         let bare = db.suggest("Blow");
         assert_eq!(bare.len(), 1);
         assert_eq!(bare[0].name, "blowjob");
+    }
+
+    #[test]
+    fn suggests_multiword_tags_for_underscored_prefixes() {
+        let db = db(&[
+            ("o:ai generated", "AI生成"),
+            ("a:aiko", "爱子"),
+            ("o:full_color", "全彩"),
+        ]);
+        for query in ["ai_", "AI_g", "other:ai_gen", "o:ai_generated"] {
+            let hits = db.suggest(query);
+            assert_eq!(hits.len(), 1, "{query}");
+            assert_eq!(hits[0].name, "ai generated");
+        }
+        assert!(db.suggest("artist:ai_g").is_empty());
+        assert_eq!(db.suggest("full_c")[0].name, "full_color");
     }
 
     #[test]

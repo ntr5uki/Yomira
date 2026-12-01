@@ -144,11 +144,13 @@ const MOCK_TAG_SUGGESTIONS: TagSuggestion[] = [
   { namespace: "male", name: "shotacon", translated: "正太" },
   { namespace: "language", name: "chinese", translated: "中文" },
   { namespace: "artist", name: "shindol", translated: "新堂エル" },
+  { namespace: "other", name: "ai generated", translated: "AI生成" },
   { namespace: "parody", name: "touhou_project", translated: "东方Project" },
 ];
 
 function startsWithCi(haystack: string, needle: string): boolean {
-  return needle.length > 0 && haystack.toLowerCase().startsWith(needle.toLowerCase());
+  const prefix = needle.toLowerCase().replace(/_/g, " ");
+  return prefix.length > 0 && haystack.toLowerCase().replace(/_/g, " ").startsWith(prefix);
 }
 
 function mockSuggest(query: string): TagSuggestion[] {

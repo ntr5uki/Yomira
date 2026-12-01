@@ -26,8 +26,8 @@ export function tagTokenAt(text: string, caret: number): SearchToken | null {
 }
 
 export function insertTagSuggestion(text: string, token: SearchToken, suggestion: TagSuggestion) {
-  // The packed tag DB uses underscores; both quoted names and that format
-  // work with EH's search syntax. Quote actual spaces supplied by a source.
+  // Quote multiword names as returned by the dictionary; names already using
+  // underscores are valid single terms in EH's search syntax.
   const name = /\s/.test(suggestion.name) ? `"${suggestion.name.replace(/"/g, '\\"')}"` : suggestion.name;
   const tag = `${token.prefix}${suggestion.namespace}:${name}`;
   const suffix = text.slice(token.end);

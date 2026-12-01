@@ -28,6 +28,17 @@ test.describe("search", () => {
     await expect(listbox.getByRole("option", { name: /sole_female/ })).toBeVisible();
   });
 
+  test("an underscored prefix completes a multiword tag inside an existing search", async ({ page }) => {
+    const input = await openHomeWithSeededHistory(page);
+    await input.fill("language:chinese ai_");
+    const suggestion = page.getByRole("option", { name: /ai generated/ });
+    await expect(suggestion).toBeVisible();
+    await input.pressSequentially("g");
+    await expect(suggestion).toBeVisible();
+    await suggestion.click();
+    await expect(input).toHaveValue('language:chinese other:"ai generated" ');
+  });
+
   test("focusing the empty search input shows the search-history dropdown", async ({
     page,
   }) => {
